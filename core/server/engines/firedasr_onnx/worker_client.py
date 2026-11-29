@@ -36,6 +36,7 @@ class FireRedWorkerClient:
         self._lock = threading.Lock()
         self._next_id = 0
         self._log_path = ROOT / "logs" / "firedasr_worker.log"
+        self._pid_path = ROOT / "logs" / "firedasr_worker.pid"
 
     # ---------- 生命周期 ----------
     def _cmd(self):
@@ -56,6 +57,28 @@ class FireRedWorkerClient:
             cmd += ["--no-vad"]
         return cmd
 
+    def _kill_stale(self):
+        """上一次服务被强杀时工作进程会变成孤儿并占着显存。
+        按上次记下的 PID 收尾；/FI 限定镜像名（python.exe），PID 被复用时也伤不到别的进程。
+        （对齐 crispasr_qwen3/server_client.py 的 _kill_stale。）"""
+        try:
+            pid = int(self._pid_path.read_text(encoding="utf-8").strip())
+        except Exception:
+            return
+        try:
+            r = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/FI", "IMAGENAME eq python.exe", "/F"],
+                capture_output=True, text=True, timeout=15,
+                creationflags=subprocess.CREATE_NO_WINDOW if IS_WIN else 0)
+            if r.returncode == 0:
+                logger.info(f"已清理上次残留的 FireRed 工作进程 PID={pid}")
+        except Exception:
+            pass
+        try:
+            self._pid_path.unlink()
+        except Exception:
+            pass
+
     def _env(self):
         env = os.environ.copy()
         # 父进程是 PyInstaller 打出来的，这些变量会把外部解释器的 sys.path 带歪
@@ -71,6 +94,7 @@ class FireRedWorkerClient:
         for p in (c.python_exe, c.model_dir):
             if not os.path.exists(p):
                 raise WorkerError(f"小红书 ONNX 链路缺件：{p}")
+        self._kill_stale()
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
         log = open(self._log_path, "a", encoding="utf-8", errors="replace")
         log.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} start =====\n")
@@ -82,6 +106,10 @@ class FireRedWorkerClient:
             stderr=log, cwd=str(WORKER_PY.parent), env=self._env(),
             text=True, encoding="utf-8", errors="replace", bufsize=1,
             creationflags=flags)
+        try:
+            self._pid_path.write_text(str(self._proc.pid), encoding="utf-8")
+        except Exception:
+            pass
         self._log = log
         self._q = queue.Queue()
         self._lines = threading.Thread(target=self._pump, daemon=True,
@@ -212,3 +240,7 @@ class FireRedWorkerClient:
                 pass
         self._log = None
         self._q = None
+        try:
+            self._pid_path.unlink()
+        except Exception:
+            pass

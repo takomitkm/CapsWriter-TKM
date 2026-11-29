@@ -120,36 +120,47 @@ class ProcessManager:
         # 请求主系统同步退出
         self.app.stop()
 
-    def _cleanup_orphan_crispasr(self):
-        """兜底清理残留在外的 CrispASR 服务进程。
+    # 常驻外部进程引擎的兜底清理映射：model_type -> (pid 文件名, taskkill 镜像名)
+    # 这两个引擎的常驻进程由识别子进程内的适配器拉起，进程 id 记在 logs/ 下。
+    # 正常路径 Worker.stop() → loader.cleanup() → engine.cleanup() → client.close()
+    # 会 terminate 它；但主进程只等 worker 2 秒就强杀（见 stop()），worker 一旦
+    # 来不及走到 client.close()，常驻进程就会变成孤儿继续占着显存。
+    _ORPHAN_ENGINE_SPECS = {
+        "crispasr_qwen3": ("crispasr_qwen3_server.pid", "crispasr.exe"),
+        "firedasr_onnx": ("firedasr_worker.pid", "python.exe"),
+    }
 
-        CrispASR 常驻 HTTP 服务由识别子进程内的适配器拉起
-        （core/server/engines/crispasr_qwen3/server_client.py），进程 id 记在
-        logs/crispasr_qwen3_server.pid。正常路径下 Worker.stop() →
-        loader.cleanup() → engine.cleanup() → client.close() 会 terminate 它；
-        但主进程只等 worker 2 秒就强杀（见 stop()），worker 一旦来不及走到
-        client.close()，crispasr 就会变成孤儿继续占着显存。
+    def _cleanup_orphan_engine(self):
+        """兜底清理残留在外的常驻引擎进程（按 model_type 分派）。
 
-        这里按 pid 文件 + 镜像名收尾（与 server_client._kill_stale 同款：
-        /FI 限定镜像名，pid 被复用时也伤不到别的进程），保证任何退出路径下
-        crispasr 都被带走，不再留给下次启动去清。
+        按 pid 文件 + 镜像名收尾（与各引擎的 _kill_stale 同款：/FI 限定镜像名，
+        pid 被复用时也伤不到别的进程），保证任何退出路径下常驻进程都被带走，
+        不再留给下次启动去清。非外部进程引擎（官方 onnx/funasr 等）没有 pid
+        文件，本方法静默返回。
         """
         try:
-            pid_file = Path(__file__).resolve().parents[3] / "logs" / "crispasr_qwen3_server.pid"
+            from config_server import ServerConfig as Config
+            model_type = Config.model_type.lower()
+            pid_name, image_name = self._ORPHAN_ENGINE_SPECS[model_type]
+        except Exception:
+            return
+        try:
+            pid_file = Path(__file__).resolve().parents[3] / "logs" / pid_name
             pid = int(pid_file.read_text(encoding="utf-8").strip())
         except Exception:
             return
         try:
             r = subprocess.run(
-                ["taskkill", "/PID", str(pid), "/FI", "IMAGENAME eq crispasr.exe", "/F"],
+                ["taskkill", "/PID", str(pid), "/FI", f"IMAGENAME eq {image_name}", "/F"],
                 capture_output=True, text=True, timeout=15,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             if r.returncode == 0:
-                logger.info(f"已清理退出时残留的 CrispASR 服务 PID={pid}")
+                logger.info(f"已清理退出时残留的 {model_type} 常驻进程 PID={pid}")
             else:
-                logger.debug(f"CrispASR 清理未命中（可能已退出）：{r.stdout.strip()} {r.stderr.strip()}")
+                logger.debug(f"{model_type} 清理未命中（可能已退出）："
+                             f"{r.stdout.strip()} {r.stderr.strip()}")
         except Exception as e:
-            logger.warning(f"CrispASR 兜底清理失败：{e}")
+            logger.warning(f"{model_type} 兜底清理失败：{e}")
         try:
             pid_file.unlink()
         except Exception:
@@ -174,5 +185,5 @@ class ProcessManager:
                 logger.debug("子进程未响应优雅退出，执行强制终止")
                 self._process.terminate()
 
-        # 兜底清理：worker 可能来不及走到 client.close() 就把 crispasr 变成孤儿
-        self._cleanup_orphan_crispasr()
+        # 兜底清理：worker 可能来不及走到 client.close() 就把常驻引擎进程变成孤儿
+        self._cleanup_orphan_engine()
