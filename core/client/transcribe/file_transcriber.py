@@ -32,18 +32,18 @@ if TYPE_CHECKING:
 class FileTranscriber:
     """
     文件转录器
-    
+
     协调转录流程：
     1. 检查环境与文件
     2. 调用 MediaTool 提取音频
     3. 通过 WebSocket 发送数据
     4. 调用 ResultHandler 处理结果
     """
-    
+
     def __init__(self, app: CapsWriterClient, file: Path):
         """
         初始化文件转录器
-        
+
         Args:
             app: 客户端 App 实例
             file: 要转录的文件路径
@@ -62,7 +62,7 @@ class FileTranscriber:
     def _ws_manager(self) -> 'WebSocketManager':
         """快捷访问桥接到 app.ws"""
         return self.app.ws
-    
+
     async def check(self) -> bool:
         """检查转录条件"""
         # 检查文件是否存在
@@ -78,47 +78,58 @@ class FileTranscriber:
         if not await self._ws_manager.connect():
             logger.error("无法连接到服务端")
             return False
-        
-        
+
+
         return True
-    
-    async def send(self) -> None:
-        """发送音频数据到服务端 (异步流式处理)"""
-        
+
+    async def send(self) -> bool:
+        """发送音频数据到服务端 (异步流式处理)
+
+        终包只在 ffmpeg 退出码为 0 且 stdout 已 EOF 后发送；
+        解码失败/取消/发送失败不发终包，并终止回收子进程。
+
+        Returns:
+            True = 上传完成且终包已发送；False = 发送未完成
+        """
+
         self.task_id = str(uuid.uuid1())
         console.print(f'\n任务标识：{self.task_id}')
         console.print(f'    处理文件：{self.file}')
-        
+
         # 1. 预先获取时长
         self._audio_duration = await MediaTool.get_audio_duration(self.file)
         if self._audio_duration > 0:
             console.print(f'    音频长度：{self._audio_duration:.2f}s')
-        
+
         logger.info(f"开始转录文件: {self.file}, 任务ID: {self.task_id}")
-        
+
         # 2. 启动 FFmpeg 进程
         ffmpeg_cmd = MediaTool.build_ffmpeg_cmd(self.file)
-        
+
         process = None
+        stderr_lines: list = []
         try:
             process = await asyncio.create_subprocess_exec(
                 *ffmpeg_cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL
+                stderr=asyncio.subprocess.PIPE
             )
             if process.stdout is None:
                 raise ConnectionError("无法读取 FFmpeg 输出")
-            
+
+            # stderr 有界持续消费：不阻塞 ffmpeg，失败时仅取最后几行做日志
+            stderr_task = asyncio.create_task(self._consume_stderr(process, stderr_lines))
+
             # 分块大小：1分钟音频 (16000 * 4 * 60 bytes)
             chunk_size = 16000 * 4 * 60
             bytes_sent = 0
             progress = 0.0
-            
+
             while True:
                 data = await process.stdout.read(chunk_size)
                 if not data:
                     break
-                
+
                 bytes_sent += len(data)
                 progress = bytes_sent / 4 / 16000
                 if self._audio_duration > 0:
@@ -141,6 +152,33 @@ class FileTranscriber:
                 if not await self._ws_manager.send(message):
                     raise ConnectionError("消息发送失败，连接可能已断开")
 
+            # stdout 已 EOF：先确认 ffmpeg 正常退出，再发终包
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+            await self._terminate_process(process)
+            if process.returncode != 0:
+                tail = ''.join(stderr_lines[-5:])
+                logger.error(f"FFmpeg 解码失败 rc={process.returncode}，不发送终包: {tail}")
+                console.print(f'\n    FFmpeg 解码失败（rc={process.returncode}），本次不提交识别')
+                return False
+            # 空音轨（0 字节）或尾残字节（非 4 字节对齐的 float32）都不是完整成功
+            if bytes_sent < 4:
+                logger.error(f"FFmpeg 未产出有效音频帧（{bytes_sent} 字节），不发送终包")
+                console.print('\n    未从文件中提取到音轨，本次不提交识别')
+                return False
+            if bytes_sent % 4 != 0:
+                logger.error(f"FFmpeg 输出存在尾残字节（{bytes_sent % 4} 字节），不发送终包")
+                console.print('\n    音频数据不完整（尾残字节），本次不提交识别')
+                return False
+            stderr_tail = ''.join(stderr_lines[-5:])
+            if stderr_tail:
+                logger.debug(f"FFmpeg stderr: {stderr_tail}")
+
             # 发送结束标志
             final_message = AudioMessage(
                 task_id=self.task_id,
@@ -155,43 +193,95 @@ class FileTranscriber:
             )
             if not await self._ws_manager.send(final_message):
                 raise ConnectionError("结束标志发送失败")
-            await process.wait()
-            
+
             if self._audio_duration == 0:
-                self._audio_duration = progress 
+                self._audio_duration = progress
                 console.print(f'    音频长度：{self._audio_duration:.2f}s')
 
             logger.debug("音频数据发送完成")
-            
-        except ConnectionError as e:
+            return True
+
+        except (ConnectionError, asyncio.TimeoutError) as e:
             logger.error(f"发送数据失败: {e}, 文件: {self.file}")
-            if process is not None and process.returncode is None:
-                process.terminate()
-            return
+            if process is not None:
+                await self._terminate_process(process)
+            return False
         except Exception as e:
             logger.error(f"转录发送异常: {e}", exc_info=True)
-            if process is not None and process.returncode is None:
-                process.terminate()
+            if process is not None:
+                await self._terminate_process(process)
+            return False
+
+    @staticmethod
+    async def _consume_stderr(process, sink: list) -> None:
+        """有界消费子进程 stderr，避免管道写满阻塞；内容只进日志不进 UI。"""
+        if process.stderr is None:
             return
-    
-    async def receive(self) -> None:
-        """接收转录结果"""
-        
-        message: Optional[RecognitionMessage] = None
         try:
-            error_notified = False
+            while True:
+                line = await process.stderr.readline()
+                if not line:
+                    break
+                sink.append(line.decode('utf-8', errors='replace'))
+        except (ProcessLookupError, ValueError, OSError):
+            pass
+
+    @staticmethod
+    async def _terminate_process(process) -> None:
+        """回收子进程：terminate → 最多等 2 秒 → kill → wait。"""
+        if process is None or process.returncode is not None:
+            return
+        try:
+            process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                process.kill()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=2.0)
+                except (ProcessLookupError, OSError, asyncio.TimeoutError):
+                    pass
+        except (ProcessLookupError, OSError):
+            pass
+
+    async def receive(self) -> str:
+        """接收转录结果：核对任务 ID，非终错误锁定失败，晚到终包忽略。
+
+        Returns:
+            终态字符串：'ok' / 'no_input' / 'no_speech' / 'no_text' /
+            'failed' / 'cancelled' / 'error'
+        """
+
+        task_id = self.task_id
+        message: Optional[RecognitionMessage] = None
+        failed = False
+        error_notified = False
+        try:
             while True:
                 msg = await self._ws_manager.receive()
                 if not msg:
                     break
-                
-                if msg.error:
+
+                if msg.task_id != task_id:
+                    logger.warning(f"收到无关任务回帧，忽略: {msg.task_id}")
+                    continue
+
+                status = getattr(msg, 'status', '') or ''
+                if msg.error and status not in ('no_input', 'no_speech', 'no_text'):
+                    # 引擎失败/取消（含旧服务端无 status 只填 error 的帧）
                     logger.error(f"服务端识别失败: {msg.error}, 文件: {self.file}")
                     if not error_notified:
                         console.print(f'    识别失败：{msg.error}', style='bold red', markup=False)
                         error_notified = True
+                    # 非终错误先锁定失败：后续成功终帧一律忽略，不再保存
+                    failed = True
                     if msg.is_final:
-                        return
+                        return status if status in ('failed', 'cancelled') else 'failed'
+                    continue
+
+                if failed:
+                    # 错误后晚到的终包忽略
+                    continue
 
                 console.print(f'    转录进度: {msg.duration:.2f}s', end='\r')
                 if msg.is_final:
@@ -199,29 +289,40 @@ class FileTranscriber:
                     break
         except ConnectionError as e:
             logger.error(f"{e}, 文件: {self.file}")
-            return
+            return 'error'
         except Exception as e:
             logger.error(f"接收消息错误: {e}")
-            return
+            return 'error'
 
         if message is None:
+            if failed:
+                return 'failed'
             logger.warning(f"未收到最终识别结果，跳过保存: {self.file}")
-            return
+            return 'error'
+
+        # 终帧交付条件：仅 status=ok 且非空文本才产出工件；
+        # 空音轨（no_input）、no_speech/no_text、旧端空成功一律视为无可交付文本
+        status = getattr(message, 'status', '') or 'ok'
+        if status != 'ok' or not (message.text or '').strip():
+            logger.warning(f"终帧无可交付文本（{status}），不保存: {self.file}")
+            console.print(f'    识别结果为空（{status}），未保存文件')
+            return status if status in ('no_input', 'no_speech', 'no_text', 'cancelled', 'failed') else 'no_text'
 
         # 应用热词并同步 tokens
         self._apply_hotwords(message)
 
         # 调用结果处理器进行保存和格式化
         text_display = ResultHandler.save_results(self.file, message)
-        
+
         process_duration = message.time_complete - message.time_start
         console.print(f'\033[K    处理耗时：{process_duration:.2f}s')
         console.print(f'    识别结果：\n[green]{text_display}')
-        
+
         logger.info(
             f"转录完成: {self.file}, 处理耗时: {process_duration:.2f}s, "
             f"文本长度: {len(text_display)}"
         )
+        return 'ok'
 
     def _apply_hotwords(self, message: RecognitionMessage) -> None:
         """对识别结果应用热词替换并同步 tokens"""
@@ -243,15 +344,17 @@ class FileTranscriber:
         if Config.hot_rule:
             corrected = self.app.hotword.get_rule_corrector().substitute(corrected)
 
-        # 3. 有变化则同步到 tokens 并更新 message
-        if corrected != text_accu and message.tokens:
-            new_tokens, new_timestamps = sync_tokens_from_text(
-                message.tokens, message.timestamps, corrected
-            )
+        # 3. 有变化则更新 message
+        if corrected != text_accu:
+            if message.tokens:
+                # 有 tokens 时同步到 tokens，保持时间轴一致
+                new_tokens, new_timestamps = sync_tokens_from_text(
+                    message.tokens, message.timestamps, corrected
+                )
+                message.tokens = new_tokens
+                message.timestamps = new_timestamps
             message.text_accu = corrected
             message.text = corrected
-            message.tokens = new_tokens
-            message.timestamps = new_timestamps
             logger.debug(f"热词修正: {text_accu[:60]} → {corrected[:60]}")
 
     async def close(self) -> None:

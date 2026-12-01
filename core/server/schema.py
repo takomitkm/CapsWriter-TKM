@@ -48,9 +48,9 @@ class Task:
 class Result:
     """
     语音识别结果
-    
+
     封装识别进程返回的结果数据。
-    
+
     Attributes:
         task_id: 任务唯一标识
         socket_id: WebSocket 连接标识
@@ -59,14 +59,19 @@ class Result:
         time_start: 录音/音频开始时间戳
         time_submit: 片段提交时间戳
         time_complete: 识别完成时间戳
-        
+
         text: 主要输出 - 简单文本拼接（不依赖时间戳，用于语音输入）
         text_accu: 精确输出 - 时间戳去重拼接（用于字幕生成）
         tokens: 字级 token 列表（与 timestamps 对应）
         timestamps: 字级时间戳列表（秒）
-        
+
         is_final: 是否已完成所有片段识别
         error: 识别失败的原因（正常结果为空字符串）
+
+        status: 终态分类。ok=非空完整文本；no_input=无样本/太短；
+        no_speech=可靠 VAD 判无语音或明确数字静音；no_text=有样本但未产出文本；
+        failed=引擎/协议错误；cancelled=用户取消。
+        code: 稳定错误码（engine_error/backend_protocol/decode_error/cancelled 等）。
     """
     task_id: str
     socket_id: str
@@ -76,25 +81,30 @@ class Result:
     time_start: float = 0.0
     time_submit: float = 0.0
     time_complete: float = 0.0
-    
+
     # 主要输出（简单文本拼接）
     text: str = ''
-    
+
     # 精确输出（时间戳拼接）
     text_accu: str = ''
     tokens: List[str] = field(default_factory=list)
     timestamps: List[float] = field(default_factory=list)
-    
+
     is_final: bool = False
 
     # 识别失败原因
     error: str = ''
 
+    # 终态分类（见类文档）
+    status: str = 'ok'
+    # 稳定错误码（见类文档）
+    code: str = ''
+
 @dataclass
 class RecognitionSession:
     """
     识别会话
-    
+
     封装单个 task_id 的所有中间识别状态。
     """
     task_id: str

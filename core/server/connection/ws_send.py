@@ -40,7 +40,9 @@ async def ws_send(app):
                 text_accu=result.text_accu,
                 tokens=result.tokens,
                 timestamps=result.timestamps,
-                error=result.error
+                error=result.error,
+                status=result.status,
+                code=result.code
             )
 
             # 获得 socket

@@ -27,6 +27,16 @@ from core.server.merger import (
 )
 
 
+# 终态分类的人类可读文案：服务端填充 error 字段、客户端显示用
+STATUS_MESSAGES = {
+    'no_input': '没有有效音频输入',
+    'no_speech': '未检测到语音',
+    'no_text': '识别未产出文本',
+    'failed': '识别失败',
+    'cancelled': '已取消',
+}
+
+
 class TaskPipeline:
     """
     语音识别处理流水线
@@ -78,6 +88,13 @@ class TaskPipeline:
                 result.time_start, result.time_submit = task.time_start, task.time_submit
                 result.time_complete = time.time()
                 result.is_final = task.is_final
+                if task.is_final:
+                    # 空终包是流结束标志，不得覆盖前片已有成功文字：
+                    # 有文字则保持 ok，只有整段无文字才归为无输入
+                    if not result.text.strip():
+                        result.status = 'no_input'
+                        result.code = 'no_input'
+                        result.error = STATUS_MESSAGES['no_input']
                 return result
 
             # 3. 执行识别推理
@@ -155,7 +172,19 @@ class TaskPipeline:
                     result.tokens, result.timestamps = chars, [i * t_per_char for i in range(len(chars))]
             
             result.is_final = True
-            
+
+            # 终态分类基于累积结果：有非空文字即成功，
+            # 引擎在末段给的 no_speech/no_text 不覆盖前片已有的成功文字；
+            # 空成功按引擎末段的可靠判断（no_speech）或 no_text 归类，不谎称引擎异常
+            final_status = stream.result.status
+            if not result.text.strip():
+                if final_status in ('no_speech', 'no_text'):
+                    result.status = final_status
+                else:
+                    result.status = 'no_text'
+                result.code = stream.result.code or result.status
+                result.error = STATUS_MESSAGES.get(result.status, result.status)
+
             # 打印统计
             process_time = result.time_complete - task.time_submit
             rtf = process_time / result.duration if result.duration > 0 else 0

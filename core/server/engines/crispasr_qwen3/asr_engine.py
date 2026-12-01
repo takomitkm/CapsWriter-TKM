@@ -10,7 +10,7 @@ from typing import List, Optional
 
 import numpy as np
 
-from ..base import BaseASREngine, RecognitionStream, EngineCapabilities
+from ..base import BaseASREngine, RecognitionStream, EngineCapabilities, EngineTaskError
 from .. import logger
 from .server_client import CrispAsrServerClient, CrispAsrError
 
@@ -41,6 +41,9 @@ class CrispAsrQwen3Stream(RecognitionStream):
 
     def finish(self):
         if self._audio is None or self._audio.size == 0:
+            # 无样本：单独分类，不用 failed
+            self.result.status = 'no_input'
+            self.result.code = 'no_input'
             return
         try:
             r = self.engine.client.request(self._audio, self._sr)
@@ -48,7 +51,7 @@ class CrispAsrQwen3Stream(RecognitionStream):
             # 识别失败必须让用户看见：由 pipeline 转成错误帧回给客户端，
             # 这里不再静默吞掉异常
             logger.error(f"Qwen3-ASR 识别失败：{ex}")
-            raise
+            raise EngineTaskError(str(ex), code='engine_error')
         text = r.get("text", "")
         self.result.text = text
         self.result.duration = float(r.get("audio_s") or 0.0)
@@ -62,6 +65,11 @@ class CrispAsrQwen3Stream(RecognitionStream):
         total = ms.get("total") or 0.0
         logger.info(f"Qwen3-ASR：{r.get('audio_s')}s 音频 / {total}s "
                     f"RTF={(total / max(0.01, r.get('audio_s') or 0)):.3f}")
+        # Crisp 空 text 不等于静音：有样本但没产出 → no_text，
+        # 不能声称"无语音"（只有 FireRed 的 VAD 才能给出 no_speech 判断）
+        if not text.strip():
+            self.result.status = 'no_text'
+            self.result.code = 'no_text'
 
 
 class CrispAsrQwen3Engine(BaseASREngine):

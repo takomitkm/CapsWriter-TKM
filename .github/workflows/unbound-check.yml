@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: "3.14"
       - name: Install test dependencies
-        run: python -m pip install rich PyYAML colorama
+        run: python -m pip install rich PyYAML colorama numpy websockets
       - name: Queue and CI regressions
         run: python tests/review_regressions.py
       - name: File transcription regressions
