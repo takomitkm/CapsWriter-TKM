@@ -30,6 +30,22 @@ if TYPE_CHECKING:
 # 日志记录器
 
 
+def to_16k_float(data) -> bytes:
+    """48kHz float32 (frames, channels) -> 16kHz mono Float32LE 字节。
+
+    每 3 帧取平均做抗混叠下采样；不能用 data[::3]（只抽点，会跳过拼接块里
+    除首帧外的数据，导致阈值前缓存与过阈值当前块丢失）。
+    """
+    array = np.asarray(data, dtype=np.float32)
+    if array.ndim == 1:
+        array = array.reshape(-1, 1)
+    frames = array.shape[0]
+    use = frames - (frames % 3)
+    if use:
+        array = array[:use].reshape(-1, 3, array.shape[1]).mean(axis=1)
+    return np.mean(array, axis=1).astype(np.float32).tobytes()
+
+
 class AudioRecorder:
     """
     音频录制器
@@ -90,6 +106,10 @@ class AudioRecorder:
             # 生成唯一任务 ID
             self.task_id = str(uuid.uuid1())
             logger.debug(f"创建录音任务，任务ID: {self.task_id}")
+            # P0-4：注册终态所有权（本次会话代次 + 目标窗口），
+            # 迟到/重复/串窗的 final 由 ResultProcessor 依据 pending 拒绝
+            generation = getattr(self.state, 'current_generation', 0)
+            self.state.register_pending(self.task_id, generation)
 
             self._start_time = 0.0
             self._duration = 0.0
@@ -123,9 +143,10 @@ class AudioRecorder:
                         self.state.register_audio_file(self.task_id, file_path)
                         logger.debug(f"创建音频文件: {file_path}")
                     
-                    # 获取音频数据
+                    # 获取音频数据：阈值前缓存的块 + 本次过阈值的块，
+                    # 固定一次拼接顺序（cache 在前、current 在后），两块都不能丢
                     if self._cache:
-                        data = np.concatenate(self._cache)
+                        data = np.concatenate(self._cache + [task['data']])
                         self._cache.clear()
                     else:
                         data = task['data']
@@ -136,12 +157,11 @@ class AudioRecorder:
                         self._file_manager.write(data)
                     
                     # 发送音频数据用于识别
+                    # 48kHz -> 16kHz：每 3 帧取平均（抗混叠），再平均声道
                     message = AudioMessage(
                         task_id=self.task_id,
                         source='mic',
-                        data=base64.b64encode(
-                            np.mean(data[::3], axis=1).tobytes()
-                        ).decode('utf-8'),
+                        data=base64.b64encode(to_16k_float(data)).decode('utf-8'),
                         is_final=False,
                         time_start=self._start_time,
                         seg_duration=Config.mic_seg_duration,
@@ -164,9 +184,7 @@ class AudioRecorder:
                         message = AudioMessage(
                             task_id=self.task_id,
                             source='mic',
-                            data=base64.b64encode(
-                                np.mean(data[::3], axis=1).tobytes()
-                            ).decode('utf-8'),
+                            data=base64.b64encode(to_16k_float(data)).decode('utf-8'),
                             is_final=False,
                             time_start=self._start_time,
                             seg_duration=Config.mic_seg_duration,

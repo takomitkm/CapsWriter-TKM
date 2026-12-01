@@ -103,6 +103,8 @@ class RecognitionMessage:
     status: str = 'ok'
     # 稳定错误码（见类文档）
     code: str = ''
+    # 客户端会话代次（可选，用于终态幂等；旧服务端无此字段）
+    generation: Optional[int] = None
 
     def to_json(self) -> str:
         """序列化为 JSON 字符串"""
@@ -133,4 +135,5 @@ class RecognitionMessage:
             error=data.get('error', ''),
             status=status,
             code=data.get('code', ''),
+            generation=data.get('generation'),
         )

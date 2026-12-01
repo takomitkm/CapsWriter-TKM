@@ -65,20 +65,52 @@ class ClientState:
 
     # 最近一次识别结果（用于手动添加纠错记录）
     last_recognition_text: Optional[str] = None
-    
+
     # 最近一次输出内容（如果是 LLM 润色，则是润色结果；否则是原始识别结果）
     last_output_text: Optional[str] = None
-    
 
-    
+    # 终态所有权：task_id -> (generation, window_id)。在 ShortcutTask.launch 注册，
+    # ResultProcessor 消费 final 前校验；迟到/串窗结果一律不交付。
+    pending_tasks: Dict[str, tuple] = field(default_factory=dict)
+    # 已消费的终态集合：(task_id, generation)，有限期限 tombstone，防重复交付
+    final_tombstones: set = field(default_factory=set)
+
+    def register_pending(self, task_id: str, generation: int, window_id: str = '') -> None:
+        """注册一次录音尝试的所有权（客户端会话代次 + 目标窗口）。"""
+        self.pending_tasks[task_id] = (generation, window_id)
+        self.final_tombstones = {
+            t for t in self.final_tombstones if t[0] != task_id
+        }
+
+    def owns_task(self, task_id: str, generation: int) -> bool:
+        """该 task_id 当前代次是否归本客户端所有。"""
+        entry = self.pending_tasks.get(task_id)
+        return entry is not None and entry[0] == generation
+
+    def consume_final(self, task_id: str, generation: int) -> bool:
+        """尝试消费终态：仅持有所有权且未消费过时成功（at-most-once）。"""
+        if not self.owns_task(task_id, generation):
+            return False
+        key = (task_id, generation)
+        if key in self.final_tombstones:
+            return False
+        self.final_tombstones.add(key)
+        return True
+
+    def drop_pending(self, task_id: str) -> None:
+        """任务终结/取消后移除 pending，避免迟到结果被当新任务。"""
+        self.pending_tasks.pop(task_id, None)
+
+
+
     def reset(self) -> None:
         """
         重置状态
-        
+
         清理所有状态，关闭连接和流。用于重新初始化或退出时清理。
         """
         logger.debug("正在重置客户端状态...")
-        
+
         # 关闭 WebSocket 连接
         ws = self.websocket
         if ws is not None:
@@ -88,7 +120,7 @@ class ClientState:
             except Exception:
                 pass
             self.websocket = None
-        
+
         # 关闭音频流
         if self.stream is not None:
             try:
@@ -97,41 +129,43 @@ class ClientState:
             except Exception:
                 pass
             self.stream = None
-        
+
         # 重置其他状态
         self.recording = False
         self.recording_start_time = 0.0
         self.audio_files.clear()
-        
+        self.pending_tasks.clear()
+        self.final_tombstones.clear()
+
         logger.debug("客户端状态重置完成")
-    
+
     def start_recording(self, start_time: float) -> None:
         """
         开始录音
-        
+
         Args:
             start_time: 录音开始的时间戳
         """
         self.recording = True
         self.recording_start_time = start_time
         logger.debug(f"录音状态已更新: recording=True, start_time={start_time:.2f}")
-    
+
     def stop_recording(self) -> float:
         """
         停止录音
-        
+
         Returns:
             录音持续时间（秒）
         """
         duration = 0.0
         if self.recording_start_time > 0:
             duration = time.time() - self.recording_start_time
-        
+
         self.recording = False
         self.recording_start_time = 0.0
         logger.debug(f"录音状态已更新: recording=False, duration={duration:.2f}s")
         return duration
-    
+
     @property
     def is_connected(self) -> bool:
         """检查 WebSocket 是否已连接"""
@@ -141,25 +175,25 @@ class ClientState:
             return not self.websocket.closed
         except AttributeError:
             return self.websocket is not None
-    
+
     def register_audio_file(self, task_id: str, file_path: Path) -> None:
         """
         注册音频文件
-        
+
         Args:
             task_id: 任务ID
             file_path: 音频文件路径
         """
         self.audio_files[task_id] = file_path
         logger.debug(f"注册音频文件: task_id={task_id}, path={file_path}")
-    
+
     def pop_audio_file(self, task_id: str) -> Optional[Path]:
         """
         获取并移除音频文件路径
-        
+
         Args:
             task_id: 任务ID
-            
+
         Returns:
             音频文件路径，如果不存在则返回 None
         """
@@ -171,7 +205,7 @@ class ClientState:
     def set_output_text(self, text: str) -> None:
         """
         设置最近一次输出文本
-        
+
         Args:
             text: 输出文本内容
         """

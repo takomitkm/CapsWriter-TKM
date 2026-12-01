@@ -31,54 +31,55 @@ AudioWriter = Union[Popen, wave.Wave_write]
 class AudioFileManager:
     """
     音频文件管理器
-    
+
     负责音频文件的完整生命周期管理：
     - 创建：根据是否安装 FFmpeg 选择 MP3 或 WAV 格式
     - 写入：将音频数据写入文件
     - 完成：关闭文件句柄
     - 重命名：根据识别文本重命名文件
     """
-    
+
     SAMPLE_RATE = 48000
-    
+
     def __init__(self):
         """初始化音频文件管理器"""
         self.file_path: Optional[Path] = None
         self.file_handle: Optional[AudioWriter] = None
         self.channels: int = 1
+        self._pcm_chunks: list = []  # 可恢复 WAV 的 PCM16LE 累积块
         self._has_ffmpeg = shutil.which('ffmpeg') is not None
-        
+
         if self._has_ffmpeg:
             logger.debug("检测到 FFmpeg，将使用 MP3 格式保存录音")
         else:
             logger.debug("未检测到 FFmpeg，将使用 WAV 格式保存录音")
-    
+
     def create(self, channels: int, time_start: float) -> Tuple[Path, AudioWriter]:
         """
         创建音频文件
-        
+
         Args:
             channels: 音频声道数
             time_start: 录音开始时间戳
-            
+
         Returns:
             (文件路径, 文件写入句柄) 元组
         """
         self.channels = channels
-        
+
         # 构建目录和文件名
         local_time = time.localtime(time_start)
         time_year = time.strftime('%Y', local_time)
         time_month = time.strftime('%m', local_time)
         time_ymdhms = time.strftime("%Y%m%d-%H%M%S", local_time)
-        
+
         folder_path = Path() / time_year / time_month / 'assets'
         makedirs(folder_path, exist_ok=True)
-        
+
         # 创建临时文件名
         file_path = tempfile.mktemp(prefix=f'({time_ymdhms})', dir=folder_path)
         file_path = Path(file_path)
-        
+
         if self._has_ffmpeg:
             # 使用 FFmpeg 输出 MP3
             file_path = file_path.with_suffix('.mp3')
@@ -101,23 +102,26 @@ class AudioFileManager:
             file_handle.setsampwidth(2)  # 16-bit
             file_handle.setframerate(self.SAMPLE_RATE)
             logger.debug(f"创建 WAV 文件: {file_path}")
-        
+
         self.file_path = file_path
         self.file_handle = file_handle
-        
+
         return file_path, file_handle
-    
+
     def write(self, data: np.ndarray) -> None:
         """
         写入音频数据
-        
+
         Args:
             data: 音频数据数组（float32 格式）
         """
         if self.file_handle is None:
             logger.warning("尝试写入数据但文件未打开")
             return
-        
+
+        # 可恢复 WAV：保留 PCM16LE，供 publish_wav 独立生成/校验
+        self._pcm_chunks.append((data * (2**15 - 1)).astype(np.int16).tobytes())
+
         if isinstance(self.file_handle, Popen):
             # FFmpeg 进程
             self.file_handle.stdin.write(data.tobytes())
@@ -126,17 +130,62 @@ class AudioFileManager:
             # WAV 文件：转换 float32 -> int16
             int_data = (data * (2**15 - 1)).astype(np.int16).tobytes()
             self.file_handle.writeframes(int_data)
-    
+
+    def publish_wav(self) -> Optional[Path]:
+        """独立生成可恢复 WAV：独占创建、写 PCM16LE、校验可读与样本数。
+
+        不覆盖同名；失败返回 None 并保留已有文件。
+        """
+        if not self._pcm_chunks:
+            return None
+        base = self.file_path.parent if self.file_path else Path() / 'recover'
+        base.mkdir(parents=True, exist_ok=True)
+        for index in range(1000):
+            candidate = base / f'recover-{int(time.time())}-{index:03d}.wav'
+            try:
+                with candidate.open('xb') as raw:
+                    with wave.open(raw, 'wb') as w:
+                        w.setnchannels(self.channels)
+                        w.setsampwidth(2)
+                        w.setframerate(self.SAMPLE_RATE)
+                        for chunk in self._pcm_chunks:
+                            w.writeframes(chunk)
+            except FileExistsError:
+                continue
+            except Exception as e:
+                logger.error(f"生成可恢复 WAV 失败: {e}")
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
+                return None
+            # 校验可读、样本数非零
+            try:
+                with wave.open(str(candidate), 'rb') as w:
+                    if w.getnframes() <= 0:
+                        logger.error("可恢复 WAV 样本数为 0")
+                        candidate.unlink()
+                        return None
+            except Exception as e:
+                logger.error(f"校验可恢复 WAV 失败: {e}")
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
+                return None
+            return candidate
+        return None
+
     def finish(self) -> Optional[Path]:
         """
         完成音频文件写入
-        
+
         Returns:
             音频文件路径
         """
         if self.file_handle is None:
             return self.file_path
-        
+
         try:
             if isinstance(self.file_handle, Popen):
                 self.file_handle.stdin.close()
@@ -148,34 +197,34 @@ class AudioFileManager:
             logger.error(f"关闭音频文件时发生错误: {e}")
         finally:
             self.file_handle = None
-        
+
         return self.file_path
-    
+
     def rename(self, text: str, time_start: float) -> Optional[Path]:
         """
         根据识别文本重命名音频文件
-        
+
         Args:
             text: 识别出的文本
             time_start: 录音开始时间戳
-            
+
         Returns:
             重命名后的文件路径，如果失败返回 None
         """
         if self.file_path is None or not self.file_path.exists():
             logger.warning(f"文件不存在，无法重命名: {self.file_path}")
             return None
-        
+
         # 构建新文件名
         time_ymdhms = time.strftime("%Y%m%d-%H%M%S", time.localtime(time_start))
-        
+
         # 截取文本并清理非法字符
         text_clean = text[:Config.audio_name_len]
         text_clean = re.sub(r'[\\/:\"*?<>|]', ' ', text_clean)
-        
+
         file_stem = f'({time_ymdhms}){text_clean}'
         new_path = self.file_path.with_name(file_stem + self.file_path.suffix)
-        
+
         try:
             self.file_path.rename(new_path)
             logger.debug(f"音频文件已重命名: {self.file_path.name} -> {new_path.name}")

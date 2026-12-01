@@ -36,15 +36,18 @@ class TaskBuffer:
         self._buffers[tid].append(task)
 
     def pop(self):
-        """取出最新 session 的下一个任务。没有待处理任务时返回 None。"""
+        """取出最老 session 的下一个任务（跨 session 公平轮转，session 内 FIFO）。"""
         if not self._buffers:
             return None
 
-        tid, buf = next(reversed(self._buffers.items()))
+        tid, buf = next(iter(self._buffers.items()))
         task = buf.popleft()
 
         if not buf:
             del self._buffers[tid]
+        else:
+            # 该 session 仍有待处理任务：移到末尾，让其他 session 轮到
+            self._buffers.move_to_end(tid)
 
         return task
 

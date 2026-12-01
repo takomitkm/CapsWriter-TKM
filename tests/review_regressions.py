@@ -376,9 +376,18 @@ def client_contract_cases():
                 return types.SimpleNamespace(substitute=lambda text: text)
 
         popped = []
+        consumed = set()
+        def consume_final(tid, gen):
+            key = (tid, gen)
+            if key in consumed:
+                return False
+            consumed.add(key)
+            return True
         app_state = types.SimpleNamespace(
             pop_audio_file=lambda tid: popped.append(tid) or None,
             set_output_text=lambda t: None,
+            pending_tasks={'t1': (0, 'win-A')},
+            consume_final=consume_final,
             last_recognition_text=None, websocket=None, recording=False)
         app = types.SimpleNamespace(state=app_state, ws=None, hotword=HotwordSpy(),
                                     output=OutputSpy(), diary=DiarySpy(), llm=None)
@@ -395,18 +404,25 @@ def client_contract_cases():
         assert app.output.calls == [] and udp_sent == [] and app.diary.writes == [] and enters == []
         assert toasts == [] and popped == ['t1']
 
-        # 2) failed 终帧：零交付 + 错误 toast
+        # 2) failed 终帧：零交付 + 错误 toast（新任务代次：消费一次）
+        consumed.clear()
         await proc._handle_message(frame(status='failed', code='engine_error', error='识别失败'))
         assert app.output.calls == [] and udp_sent == [] and app.diary.writes == [] and enters == []
         assert len(toasts) == 1 and popped == ['t1', 't1']
 
         # 3) no_speech 终帧：分类显示，不当引擎异常
+        consumed.clear()
         await proc._handle_message(frame(status='no_speech', code='no_speech', error='未检测到语音'))
         assert app.output.calls == [] and toasts == ['识别失败']  # 未弹引擎错误 toast
 
         # 4) 成功终帧：正常交付一次（output + UDP）
+        consumed.clear()
         await proc._handle_message(frame(text='乙', status='ok'))
         assert app.output.calls == ['乙'] and udp_sent == ['乙'] and app.diary.writes == []
+
+        # 5) 重复同 id 成功终帧：tombstone 拒绝，不重复交付
+        await proc._handle_message(frame(text='乙', status='ok'))
+        assert app.output.calls == ['乙'] and udp_sent == ['乙'], '重复终态不得二次交付'
 
     _asyncio.run(run())
     print('P01_CLIENT_NO_DELIVERY_OK: non-success finals deliver nothing; success delivers once')
