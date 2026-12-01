@@ -1,7 +1,6 @@
 package com.capswriter.tkm.ime;
 
 import android.inputmethodservice.InputMethodService;
-import android.text.InputType;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -14,7 +13,7 @@ import android.widget.TextView;
  *
  * 本版不接识别后端，只验证「输入法可见 + 一次提交 + 会话失效守卫」的确定性流程：
  *  - 按「演示」按钮提交一段固定文本，走真实 commitText 路径；
- *  - 提交前校验当前编辑器代次，失效则只预览、不提交；
+ *  - 提交前经 CommitGuard 校验代次/密码/禁止个性化学习，失效则只预览、不提交；
  *  - 每次提交最多一次，失败不自动重试，避免重复上屏。
  * 识别后端（LAN v2 / 端侧）在 D2/E 接入，复用同一 commit 契约。
  */
@@ -23,9 +22,8 @@ public class VoiceImeService extends InputMethodService {
     private TextView statusView;
     private Button demoButton;
 
-    // 当前编辑器代次：每次 startInput 递增；finish/hide 后旧代次的提交一律丢弃
-    private int editorGeneration = 0;
-    private boolean inputActive = false;
+    // 提交守卫（代次/密码/禁止个性化学习）。纯逻辑部分在 CommitGuard，单测覆盖。
+    private final CommitGuard guard = new CommitGuard();
 
     @Override
     public View onCreateInputView() {
@@ -54,8 +52,7 @@ public class VoiceImeService extends InputMethodService {
     @Override
     public void onStartInput(EditorInfo attribute, boolean restarting) {
         super.onStartInput(attribute, restarting);
-        editorGeneration++;
-        inputActive = true;
+        guard.startInput();
         if (statusView != null) {
             statusView.setText(R.string.ime_hint);
         }
@@ -63,38 +60,14 @@ public class VoiceImeService extends InputMethodService {
 
     @Override
     public void onFinishInput() {
-        inputActive = false;
-        editorGeneration++;
+        guard.finishInput();
         super.onFinishInput();
     }
 
     @Override
     public void onFinishInputView(boolean finishingInput) {
-        inputActive = false;
-        editorGeneration++;
+        guard.finishInput();
         super.onFinishInputView(finishingInput);
-    }
-
-    /** 当前编辑器是否允许提交（非密码、非禁止个性化学习、代次有效）。 */
-    private boolean canCommitNow(int generation, EditorInfo info) {
-        if (!inputActive || generation != editorGeneration) {
-            return false;
-        }
-        if (info == null) {
-            return false;
-        }
-        int variation = info.inputType & InputType.TYPE_MASK_VARIATION;
-        int typeClass = info.inputType & InputType.TYPE_MASK_CLASS;
-        if (typeClass == InputType.TYPE_CLASS_TEXT
-                && (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
-                    || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                    || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)) {
-            return false;  // 密码框：首版保守，不提交
-        }
-        if ((info.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0) {
-            return false;
-        }
-        return true;
     }
 
     /**
@@ -106,7 +79,10 @@ public class VoiceImeService extends InputMethodService {
             return false;
         }
         EditorInfo info = getCurrentInputEditorInfo();
-        if (!canCommitNow(generation, info)) {
+        boolean noPersonalized = info != null
+                && (info.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0;
+        int inputType = info != null ? info.inputType : 0;
+        if (!guard.allowCommit(generation, inputType, noPersonalized)) {
             if (statusView != null) {
                 statusView.setText("已失效，仅预览：" + text);
             }
@@ -121,7 +97,7 @@ public class VoiceImeService extends InputMethodService {
         }
         boolean ok = ic.commitText(text, 1);
         android.util.Log.i("CapsWriterIME", "commit generation=" + generation
-                + " active=" + inputActive + " ok=" + ok + " text=" + text);
+                + " ok=" + ok + " text=" + text);
         if (statusView != null) {
             statusView.setText(ok ? ("已提交：" + text) : ("提交失败，仅预览：" + text));
         }
@@ -129,8 +105,8 @@ public class VoiceImeService extends InputMethodService {
     }
 
     private void submitDemo() {
-        // 捕获点击时的代次；提交时若编辑器已切换则被守卫拒绝
-        int generation = editorGeneration;
+        // 捕获点击时的代次；提交时若编辑器已切换/失焦则被 CommitGuard 拒绝
+        int generation = guard.currentGeneration();
         commitOnce("测试语音输入", generation);
     }
 }
