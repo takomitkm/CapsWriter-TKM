@@ -42,6 +42,7 @@ class MediaTool:
             "ffprobe", "-v", "error", "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1", str(file)
         ]
+        process = None
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -53,7 +54,7 @@ class MediaTool:
                 return float(stdout.decode().strip())
         except asyncio.TimeoutError:
             logger.warning("ffprobe 获取时长超时（3 秒上限），时长按未知处理")
-            if process.returncode is None:
+            if process is not None and process.returncode is None:
                 try:
                     process.terminate()
                     await asyncio.wait_for(process.wait(), timeout=0.5)
