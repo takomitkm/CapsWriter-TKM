@@ -147,15 +147,21 @@ class FireRedWorkerClient:
                 return msg
 
     def _pump(self):
+        # 固定本次代次的 proc/queue 引用：close/restart 后 self._q 会被替换，
+        # 旧 reader 只能给旧队列投 EOF，绝不污染新代
+        proc = self._proc
+        q = self._q
+        if proc is None or proc.stdout is None or q is None:
+            return
         try:
-            for line in self._proc.stdout:
+            for line in proc.stdout:
                 line = line.strip()
                 if line:
-                    self._q.put(line)
+                    q.put(line)
         except Exception:
             pass
         finally:
-            self._q.put(None)
+            q.put(None)
 
     def _alive(self):
         return self._proc is not None and self._proc.poll() is None
