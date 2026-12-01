@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ime_label">CapsWriter TKM</string>
+    <string name="ime_hint">按住说话</string>
+    <string name="ime_stop">结束</string>
+    <string name="ime_cancel">取消</string>
+    <string name="ime_space">空格</string>
+    <string name="ime_switch">切换</string>
+</resources>
