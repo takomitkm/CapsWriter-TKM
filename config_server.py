@@ -74,6 +74,27 @@ class ServerConfig:
     gpu_unboost_cmd = 'nvidia-smi -rmc'         # GPU 取消预加速命令，恢复显存到默认频率
     gpu_unboost_timeout = 1                     # 空闲多少秒后取消加速
 
+    # ------------------------------------------------------------------
+    # LAN v2（D2）：可选的移动端协议端点，默认关闭、默认只听本机。
+    #
+    # 安全约定：
+    #   - v2_enabled 默认 False；开启后必须配置配对 token 与 TLS 证书；
+    #   - 不做 UPnP、不监听公网地址（v2_addr 默认 127.0.0.1）；
+    #   - v2_pairing_cert_fp 记录配对时的证书指纹，证书变化必须重新配对；
+    #   - v2_allow_insecure_loopback 仅供本机调试（明文），非 loopback 一律拒绝。
+    # ------------------------------------------------------------------
+    v2_enabled = False
+    v2_addr = '127.0.0.1'
+    v2_port = 6017
+    v2_certfile = ''                 # 服务端证书（PEM）
+    v2_keyfile = ''                  # 服务端私钥（PEM）
+    v2_pairing_token = ''            # 配对凭据（移动端持有；不写入日志）
+    v2_pairing_cert_fp = ''          # 配对时记录的证书 SHA-256 指纹
+    v2_allow_insecure_loopback = False
+    v2_result_timeout_seconds = 15.0  # 松手到结果的硬上限
+    v2_max_audio_seconds = 60.0
+    v2_backend = ''                  # 留空则用 model_type
+
     # 集成显卡兼容性补丁
     # os.environ["GGML_VK_DISABLE_COOPMAT"] = "1"   # AMD集显无法加载 GGUF 模型时尝试
     # os.environ["GGML_VK_DISABLE_F16"] = "1"       # 集成显卡解码有误，强制熔断时尝试
