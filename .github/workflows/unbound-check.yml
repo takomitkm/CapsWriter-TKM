@@ -25,6 +25,8 @@ jobs:
         run: python tests/file_transcriber_regressions.py
       - name: Session/IO regressions (B)
         run: python tests/b_session_io_regressions.py
+      - name: Engine lifecycle regressions (C)
+        run: python tests/c_engine_lifecycle_regressions.py
 
   pyright:
     runs-on: ubuntu-latest
@@ -55,8 +57,19 @@ jobs:
           def git(*args):
               return subprocess.check_output(["git", *args])
 
+          def commit_exists(sha):
+              if not sha or sha == "0" * 40:
+                  return False
+              try:
+                  git("cat-file", "-e", f"{sha}^{{commit}}")
+                  return True
+              except subprocess.CalledProcessError:
+                  return False
+
           base = os.environ["BASE_SHA"]
-          if not base or base == "0" * 40:
+          # force-push 会重写历史，event.before 可能在本 checkout 中不存在；
+          # 此时回退到与默认分支的 merge-base，避免 git diff 直接 128 失败。
+          if not commit_exists(base):
               default = os.environ["DEFAULT_BRANCH"]
               git("fetch", "origin", f"refs/heads/{default}:refs/remotes/origin/{default}")
               base = git("merge-base", "HEAD", f"origin/{default}").decode().strip()

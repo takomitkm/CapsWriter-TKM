@@ -527,10 +527,21 @@ workflow = yaml.safe_load((ROOT / '.github/workflows/unbound-check.yml').read_te
 code = workflow['jobs']['pyright']['steps'][-1]['run']
 compile(code, '<workflow>', 'exec')
 
-def ci_case(name, paths=b'file with space.py\0', diagnostics=None, rc=0, git_failure=False, malformed=False, expected=0):
+def ci_case(name, paths=b'file with space.py\0', diagnostics=None, rc=0, git_failure=False,
+            malformed=False, expected=0, base_exists=True, merge_base='b' * 40):
     calls = []
     def git(args):
         calls.append(args)
+        # 注意：mock 拦的是完整命令 ["git", *args]，子命令在 args[1]
+        sub = args[1] if len(args) > 1 else ''
+        if sub == 'cat-file':
+            if not base_exists:
+                raise subprocess.CalledProcessError(128, args)
+            return b''
+        if sub == 'merge-base':
+            return merge_base.encode()
+        if sub == 'fetch':
+            return b''
         assert '--diff-filter=ACMRT' in args and '-z' in args
         if git_failure:
             raise subprocess.CalledProcessError(128, args)
@@ -541,7 +552,7 @@ def ci_case(name, paths=b'file with space.py\0', diagnostics=None, rc=0, git_fai
         text = 'invalid' if malformed else json.dumps({'generalDiagnostics': diagnostics or []})
         return types.SimpleNamespace(returncode=rc, stdout=text, stderr='')
     status = 0
-    with patch.dict(os.environ, {'BASE_SHA': 'a' * 40, 'EVENT_NAME': 'push'}, clear=False), patch('subprocess.check_output', side_effect=git), patch('subprocess.run', side_effect=pyright):
+    with patch.dict(os.environ, {'BASE_SHA': 'a' * 40, 'EVENT_NAME': 'push', 'DEFAULT_BRANCH': 'master'}, clear=False), patch('subprocess.check_output', side_effect=git), patch('subprocess.run', side_effect=pyright):
         try:
             exec(compile(code, '<workflow>', 'exec'), {})
         except SystemExit as exc:
@@ -550,7 +561,9 @@ def ci_case(name, paths=b'file with space.py\0', diagnostics=None, rc=0, git_fai
             status = 1
     assert status == expected, (name, status, expected)
     if not paths or git_failure:
-        assert len(calls) == 1
+        # 失败路径只应发生一次 diff 调用（不含 cat-file/merge-base 前置）
+        diff_calls = [c for c in calls if '--diff-filter=ACMRT' in c]
+        assert len(diff_calls) == 1, (name, diff_calls)
     print('CI_CASE_OK:', name)
 
 def diag(rule):
@@ -558,6 +571,8 @@ def diag(rule):
 
 ci_case('normal with spaced filename')
 ci_case('git failure must fail', git_failure=True, expected=1)
+ci_case('missing base falls back to merge-base', base_exists=False)
+ci_case('missing base and merge-base diff fails', base_exists=False, git_failure=True, expected=1)
 ci_case('deleted-only excluded by diff filter', paths=b'')
 ci_case('possibly unbound', diagnostics=[diag('reportPossiblyUnboundVariable')], rc=1, expected=1)
 ci_case('definitely unbound', diagnostics=[diag('reportUnboundVariable')], rc=1, expected=1)
