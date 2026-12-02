@@ -75,16 +75,20 @@ jobs:
               Fail-Dump "缺少打包输出目录: $root"
           }
 
+          # build.spec 是 onedir 模式（exclude_binaries=True + contents_directory='internal'）：
+          # exe 只是 PyInstaller bootloader（实测约 385 KB），Python 运行时与第三方
+          # DLL 全在 internal/。所以这里只断言 exe 存在且非空壳（> 64 KB），
+          # 真正的体积检查放在 internal/ 的 DLL 数上。
           foreach ($exeName in @('start_server.exe', 'start_client.exe')) {
               $exePath = Join-Path $root $exeName
               if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
                   Fail-Dump "缺少可执行文件: $exePath"
               }
               $size = (Get-Item -LiteralPath $exePath).Length
-              if ($size -le 1MB) {
-                  Fail-Dump "可执行文件异常偏小（<= 1 MB，PyInstaller 产物不可能这么小）: $exePath ($size bytes)"
+              if ($size -le 64KB) {
+                  Fail-Dump "可执行文件异常偏小（<= 64 KB，bootloader 本身就不止这个量级）: $exePath ($size bytes)"
               }
-              Write-Host ("OK exe: {0} ({1:N1} MB)" -f $exePath, ($size / 1MB))
+              Write-Host ("OK exe: {0} ({1:N0} KB, onedir bootloader)" -f $exePath, ($size / 1KB))
           }
 
           # build.spec 的运行资源：internal（PyInstaller 运行时/第三方 DLL 与 datas）、
@@ -111,6 +115,16 @@ jobs:
               Fail-Dump "internal/ 下 DLL 数量异常: $dllCount（期望 >= 10）"
           }
           Write-Host "OK internal DLL count: $dllCount"
+
+          # onedir 的实质体积在 internal/：Python 运行时 + onnxruntime/sherpa/numpy 等
+          # 第三方二进制。完整包实测数百 MB，这里用 50 MB 作下界挡住空壳。
+          $internalBytes = (Get-ChildItem -Path (Join-Path $root 'internal') -Recurse -File -Force |
+              Measure-Object -Property Length -Sum).Sum
+          $internalMb = $internalBytes / 1MB
+          if ($internalMb -lt 50) {
+              Fail-Dump ("internal/ 体积异常: {0:N1} MB（期望 >= 50 MB，运行时与第三方 DLL 都在这里）" -f $internalMb)
+          }
+          Write-Host ("OK internal size: {0:N1} MB" -f $internalMb)
 
       - name: 生成发布压缩包
         run: uv run python zip_release.py
