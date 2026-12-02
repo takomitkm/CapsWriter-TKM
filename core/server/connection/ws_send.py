@@ -51,8 +51,23 @@ async def ws_send(app):
                 None,
             )
 
+            # LAN v2 连接不在 sockets 表里：先尝试回传给 v2 端点
+            delivered_v2 = False
+            v2 = getattr(getattr(app, 'socket_manager', None), 'get_v2_endpoint', None)
+            endpoint = v2() if callable(v2) else None
+            if endpoint is not None and endpoint.owns_socket(result.socket_id):
+                try:
+                    await endpoint.deliver_result(result)
+                    delivered_v2 = True
+                except Exception as e:
+                    logger.warning(
+                        f"回传 LAN v2 结果失败，任务ID: {result.task_id}: {e}")
+
             if not websocket:
-                logger.warning(f"客户端 {result.socket_id} 不存在，跳过发送结果，任务ID: {result.task_id}")
+                if delivered_v2:
+                    logger.debug(f"已回传 LAN v2 结果，任务ID: {result.task_id}")
+                else:
+                    logger.warning(f"客户端 {result.socket_id} 不存在，跳过发送结果，任务ID: {result.task_id}")
                 continue
 
             # 发送消息

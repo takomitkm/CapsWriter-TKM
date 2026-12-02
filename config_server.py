@@ -82,17 +82,20 @@ class ServerConfig:
     #   - 不做 UPnP、不监听公网地址（v2_addr 默认 127.0.0.1）；
     #   - v2_pairing_cert_fp 记录配对时的证书指纹，证书变化必须重新配对；
     #   - v2_allow_insecure_loopback 仅供本机调试（明文），非 loopback 一律拒绝。
+    #
+    # 以下条目均支持 config_local.yaml 的 `server:` 段覆盖（与环境变量同口径），
+    # 否则用户在本地配置里写了也不生效。
     # ------------------------------------------------------------------
-    v2_enabled = False
-    v2_addr = '127.0.0.1'
-    v2_port = 6017
-    v2_certfile = ''                 # 服务端证书（PEM）
-    v2_keyfile = ''                  # 服务端私钥（PEM）
-    v2_pairing_token = ''            # 配对凭据（移动端持有；不写入日志）
-    v2_pairing_cert_fp = ''          # 配对时记录的证书 SHA-256 指纹
-    v2_allow_insecure_loopback = False
-    v2_result_timeout_seconds = 15.0  # 松手到结果的硬上限
-    v2_max_audio_seconds = 60.0
+    v2_enabled = bool(_local_scalar('server', 'v2_enabled') or False)
+    v2_addr = str(_local_scalar('server', 'v2_addr') or '127.0.0.1')
+    v2_port = int(_local_scalar('server', 'v2_port') or 6017)
+    v2_certfile = _local_str('server', 'v2_certfile') or ''    # 服务端证书（PEM）
+    v2_keyfile = _local_str('server', 'v2_keyfile') or ''      # 服务端私钥（PEM）
+    v2_pairing_token = str(_local_scalar('server', 'v2_pairing_token') or '')  # 不写日志
+    v2_pairing_cert_fp = str(_local_scalar('server', 'v2_pairing_cert_fp') or '')
+    v2_allow_insecure_loopback = bool(_local_scalar('server', 'v2_allow_insecure_loopback') or False)
+    v2_result_timeout_seconds = float(_local_scalar('server', 'v2_result_timeout_seconds') or 15.0)
+    v2_max_audio_seconds = float(_local_scalar('server', 'v2_max_audio_seconds') or 60.0)
     v2_backend = ''                  # 留空则用 model_type
 
     # 集成显卡兼容性补丁
