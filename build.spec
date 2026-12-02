@@ -247,8 +247,6 @@ coll = COLLECT(
 my_files = [
     'config_client.py',
     'config_server.py',
-    'core_server.py',
-    'core_client.py',
     'hot.txt',
     'hot-server.txt',
     'hot-rule.txt',

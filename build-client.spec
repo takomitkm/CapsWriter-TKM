@@ -8,6 +8,7 @@
 
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 # from PyInstaller.building.build_main import Analysis, COLLECT
+import os
 from os.path import join, basename, dirname, exists
 from os import walk, makedirs
 from shutil import copyfile, rmtree
@@ -179,7 +180,6 @@ coll = COLLECT(
 # 复制额外所需的文件（只复制用户自己写的文件）
 my_files = [
     'config_client.py',
-    'core_client.py',
     'hot.txt',
     'hot-server.txt',
     'hot-rule.txt',
