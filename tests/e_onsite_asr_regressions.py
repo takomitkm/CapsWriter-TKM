@@ -127,10 +127,16 @@ def android_static_invariants() -> None:
     main_manifest = (ROOT / 'android' / 'app' / 'src' / 'main' / 'AndroidManifest.xml').read_text(encoding='utf-8')
     offline_manifest = (ROOT / 'android' / 'app' / 'src' / 'offline' / 'AndroidManifest.xml').read_text(encoding='utf-8')
     lan_manifest = (ROOT / 'android' / 'app' / 'src' / 'lan' / 'AndroidManifest.xml').read_text(encoding='utf-8')
-    assert 'android.permission.INTERNET' not in main_manifest, 'main manifest 不得声明 INTERNET'
+    # D2 把 INTERNET 放进 main（局域网是主后端）。offline flavor 必须用
+    # tools:node="remove" 显式移除：端侧识别不得有任何联网权限。
+    # 合并后的真实权限由 `aapt dump permissions` 在 APK 上核对（见 README）。
     assert 'android.permission.INTERNET' in offline_manifest and 'tools:node="remove"' in offline_manifest, \
         'offline flavor 必须显式移除 INTERNET'
-    assert 'android.permission.INTERNET' in lan_manifest, 'lan flavor 应声明 INTERNET（D2 预留）'
+    assert 'android.permission.INTERNET' in lan_manifest, 'lan flavor 应声明 INTERNET'
+    if 'android.permission.INTERNET' in main_manifest:
+        # main 声明了就必须由 offline 显式移除，否则 offline 会带上联网权限
+        assert 'tools:node="remove"' in offline_manifest, \
+            'main 声明 INTERNET 时 offline 必须用 tools:node="remove" 覆盖'
 
     runtime = (ROOT / 'android' / 'app' / 'src' / 'main' / 'java' / 'com' / 'capswriter' / 'tkm' / 'ime'
                / 'OfflineRuntime.java').read_text(encoding='utf-8')
