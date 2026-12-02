@@ -35,7 +35,7 @@ jobs:
           yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
           "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Unit tests (CommitGuard)
+      - name: Unit tests
         run: sh gradlew :app:testDebugUnitTest --no-daemon --console=plain
 
       - name: Assemble debug APK
@@ -46,5 +46,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: android-unit-test-report
-          path: android/app/build/reports/tests/testDebugUnitTest
+          path: android/app/build/reports/tests
           if-no-files-found: ignore
