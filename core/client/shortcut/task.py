@@ -8,10 +8,12 @@
 from __future__ import annotations
 import asyncio
 import time
+import uuid
 from threading import Event
 from typing import TYPE_CHECKING, Optional
 
 from . import logger
+from ..deadline import MIC_TERMINAL_DEADLINE, await_terminal
 from core.tools.my_status import Status
  
 if TYPE_CHECKING:
@@ -101,23 +103,35 @@ class ShortcutTask:
         # 启动识别任务
         recorder = self._get_recorder()
         self.recorder = recorder
+        # 预分配 task_id 并同步登记 pending：录音协程还没跑起来时也能立即取消
+        task_id = getattr(recorder, 'task_id', None) or str(uuid.uuid1())
+        recorder.task_id = task_id
+        recorder.generation = self._generation
+        self.state.register_pending(task_id, self._generation)
         self.task = asyncio.run_coroutine_threadsafe(
             recorder.record_and_send(),
             self.app.loop,
         )
 
     def cancel(self) -> None:
-        """取消录音任务（时间过短）"""
+        """取消录音任务（时间过短 / 超时）"""
         logger.debug(f"[{self.shortcut.key}] 取消录音任务（时间过短）")
 
         self.is_recording = False
         self.state.stop_recording()
         self._status.stop()
 
+        # 取消即刻终结本地尝试：迟到结果回来时已无所有权，不会交付
+        task_id = getattr(getattr(self, 'recorder', None), 'task_id', None)
+        if task_id:
+            finalize = getattr(self.state, 'finalize_attempt', None)
+            if finalize is not None:
+                finalize(task_id, 'cancelled')
+            else:
+                self.state.drop_pending(task_id)
+
         if self.task is None:
             return
-        if getattr(self.recorder, 'task_id', None):
-            self.state.drop_pending(self.recorder.task_id)
         self.task.cancel()
         self.task = None
 
@@ -138,10 +152,34 @@ class ShortcutTask:
             self.app.loop
         )
 
+        # 松手 → 终态预算（单调钟）：超时即在本地终结本次尝试，
+        # 服务端迟到结果一律丢弃，不再等它回来。
+        task_id = getattr(getattr(self, 'recorder', None), 'task_id', None)
+        if task_id:
+            asyncio.run_coroutine_threadsafe(
+                self._watch_terminal(task_id, self._generation),
+                self.app.loop
+            )
+
         # 执行 restore（可恢复按键 + 非阻塞模式）
         # 阻塞模式下按键不会发送到系统，状态不会改变，不需要恢复
         if self.shortcut.is_toggle_key() and not self.shortcut.suppress:
             self._restore_key()
+
+    async def _watch_terminal(self, task_id: str, generation: int) -> None:
+        """等待终态：超过预算仍未终结则本地终结并丢弃迟到结果。"""
+        try:
+            outcome = await await_terminal(
+                self.state, task_id, generation, seconds=MIC_TERMINAL_DEADLINE)
+            if outcome == 'timeout':
+                logger.warning(
+                    f"[{self.shortcut.key}] 等待终态超时（{MIC_TERMINAL_DEADLINE}s），"
+                    f"本次尝试作废，任务ID: {task_id}"
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug(f"终态等待异常: {e}")
 
     def _restore_key(self) -> None:
         """恢复按键状态（防自捕获逻辑由 ShortcutManager 处理）"""

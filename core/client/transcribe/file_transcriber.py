@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Optional
 from config_client import ClientConfig as Config
 from core.client.state import console
 from core.client.connection import WebSocketManager
+from core.client.deadline import FILE_RECEIPT_DEADLINE, FILE_STALL_DEADLINE
 from core.protocol import AudioMessage, RecognitionMessage
 from .media_tool import MediaTool
 from .result_handler import ResultHandler
@@ -126,7 +127,16 @@ class FileTranscriber:
             progress = 0.0
 
             while True:
-                data = await process.stdout.read(chunk_size)
+                # 解码停滞预算（单调钟）：ffmpeg 不再吐数据就判定上传/解码失败
+                try:
+                    data = await asyncio.wait_for(
+                        process.stdout.read(chunk_size), timeout=FILE_STALL_DEADLINE)
+                except asyncio.TimeoutError:
+                    logger.error(
+                        f"FFmpeg 输出停滞超过 {FILE_STALL_DEADLINE}s，终止上传，文件: {self.file}")
+                    console.print(f'\n    文件解码停滞（>{FILE_STALL_DEADLINE}s），本次不提交识别')
+                    await self._terminate_process(process)
+                    return False
                 if not data:
                     break
 
@@ -258,7 +268,15 @@ class FileTranscriber:
         error_notified = False
         try:
             while True:
-                msg = await self._ws_manager.receive()
+                # 回执停滞预算（单调钟）：服务端不再回帧就判定失败，不无限等待
+                try:
+                    msg = await asyncio.wait_for(
+                        self._ws_manager.receive(), timeout=FILE_RECEIPT_DEADLINE)
+                except asyncio.TimeoutError:
+                    logger.error(
+                        f"等待识别回执超时（{FILE_RECEIPT_DEADLINE}s），文件: {self.file}")
+                    console.print(f'\n    等待识别结果超时（>{FILE_RECEIPT_DEADLINE}s），本次不保存')
+                    return 'error'
                 if not msg:
                     break
 

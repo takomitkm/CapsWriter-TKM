@@ -375,6 +375,12 @@ class ResultProcessor:
     def _cleanup(self) -> None:
         """清理资源"""
         self._error_notified.clear()
+        # 连接断开：未完成的尝试一律作废（迟到结果不得交付、不得改写新连接的状态）
+        invalidate = getattr(self.state, 'invalidate_attempts', None)
+        if invalidate is not None:
+            invalidated = invalidate('disconnected')
+            if invalidated:
+                logger.debug(f"连接断开，已作废 {invalidated} 个未完成尝试")
         if self.state.websocket is not None:
             try:
                 if self.state.websocket.closed:

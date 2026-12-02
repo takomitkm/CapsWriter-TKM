@@ -65,10 +65,13 @@ class AudioRecorder:
         """
         self.app = app
         self.task_id: Optional[str] = None
+        self.generation: Optional[int] = None
         self._file_manager: Optional[AudioFileManager] = None
         self._start_time: float = 0.0
         self._duration: float = 0.0
         self._cache: list = []
+        self._send_failed: bool = False
+        self._failure_reason: str = ''
 
     @property
     def state(self) -> ClientState:
@@ -80,21 +83,56 @@ class AudioRecorder:
         """快捷访问桥接到 app.ws"""
         return self.app.ws
     
-    async def _send_message(self, message: AudioMessage) -> None:
-        """发送消息到服务端"""
-        if not self._ws_manager.is_connected:
-            if message.is_final:
-                self.state.pop_audio_file(message.task_id)
-                console.print('    服务端未连接，无法发送\n')
-                logger.warning("服务端未连接，无法发送音频数据")
+    def _fail_attempt(self, reason: str) -> None:
+        """任一次发送失败即终结整个尝试：撤销所有权，不再续发后续帧。
+
+        计划要求“一次发送失败整个尝试失效”：本地立即失效，新连接也不会
+        接续旧段；迟到结果因 pending 已撤销而无法交付。
+        """
+        if self._send_failed:
             return
-        
-        # 使用 WebSocketManager 发送协议消息
-        success = await self._ws_manager.send(message)
-        if not success and message.is_final:
-            self.state.pop_audio_file(message.task_id)
-            # 具体错误日志由 WebSocketManager 记录
+        self._send_failed = True
+        self._failure_reason = reason
+        task_id = self.task_id
+        if task_id:
+            finalize = getattr(self.state, 'finalize_attempt', None)
+            if finalize is not None:
+                finalize(task_id, 'send_failed')
+            else:
+                drop = getattr(self.state, 'drop_pending', None)
+                if drop is not None:
+                    drop(task_id)
+            self.state.pop_audio_file(task_id)
+        logger.warning(f"录音尝试已失效（{reason}），任务ID: {task_id}")
+        console.print(f'    录音已中断（{reason}），本次结果作废\n')
+
+    async def _send_message(self, message: AudioMessage) -> None:
+        """发送消息到服务端；任一次失败即终结整个尝试，不重试、不续段。"""
+        if self._send_failed:
+            return
+        try:
+            if not self._ws_manager.is_connected:
+                raise ConnectionError('服务端未连接')
+            success = await self._ws_manager.send(message)
+            if not success:
+                raise ConnectionError('消息发送失败')
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self._fail_attempt(str(e) or type(e).__name__)
     
+    def _drain_queue(self) -> int:
+        """排空共享 queue_in 的残留（begin / 阈值前 data），避免污染下一次会话。"""
+        drained = 0
+        while True:
+            try:
+                self.state.queue_in.get_nowait()
+                self.state.queue_in.task_done()
+                drained += 1
+            except asyncio.QueueEmpty:
+                break
+        return drained
+
     async def record_and_send(self) -> None:
         """
         录音并发送数据
@@ -103,13 +141,23 @@ class AudioRecorder:
         并发送到服务端进行识别。
         """
         try:
-            # 生成唯一任务 ID
-            self.task_id = str(uuid.uuid1())
-            logger.debug(f"创建录音任务，任务ID: {self.task_id}")
+            # 任务 ID：launch 时可能已预分配（便于立即取消），这里只补空缺
+            task_id = self.task_id or str(uuid.uuid1())
+            self.task_id = task_id
+            logger.debug(f"创建录音任务，任务ID: {task_id}")
+
             # P0-4：注册终态所有权（本次会话代次 + 目标窗口），
             # 迟到/重复/串窗的 final 由 ResultProcessor 依据 pending 拒绝
-            generation = getattr(self.state, 'current_generation', 0)
-            self.state.register_pending(self.task_id, generation)
+            generation = getattr(self, 'generation', None)
+            if generation is None:
+                generation = getattr(self.state, 'current_generation', 0)
+            registered = self.state.register_pending(task_id, generation)
+            if registered is False:
+                # 已在 launch 之后被取消/超时/断线终结：不得复活本次尝试
+                drained = self._drain_queue()
+                logger.debug(
+                    f"录音任务已终结，跳过发送，任务ID: {task_id}，排空残留 {drained} 条")
+                return
 
             self._start_time = 0.0
             self._duration = 0.0
@@ -129,6 +177,10 @@ class AudioRecorder:
                     logger.debug(f"录音开始，时间戳: {self._start_time}")
                     
                 elif task['type'] == 'data':
+                    # 尝试已失效：仍消费队列（保持流干净），但不再发送任何帧
+                    if self._send_failed:
+                        continue
+
                     # 在阈值之前积攒音频数据
                     if task['time'] - self._start_time < Config.threshold:
                         self._cache.append(task['data'])
@@ -172,6 +224,13 @@ class AudioRecorder:
                     asyncio.create_task(self._send_message(message))
                     
                 elif task['type'] == 'finish':
+                    # 尝试已失效（发送失败/取消/断线）：不再补发缓存帧与终帧
+                    if self._send_failed:
+                        if Config.save_audio and self._file_manager:
+                            self._file_manager.finish()
+                        logger.info(f"录音尝试已失效，不发送终帧，任务ID: {self.task_id}")
+                        break
+
                     # 如果有缓存的数据未发送，先发送缓存
                     if self._cache:
                         data = np.concatenate(self._cache)
@@ -224,17 +283,15 @@ class AudioRecorder:
             # queue_in 中，而该队列由所有录音会话共用。若不清理，下一次
             # record_and_send() 会读到带旧 task_id 语义的脏数据，导致
             # 「前文丢失 / 旧结果混入」的串线问题。
-            drained = 0
-            while True:
-                try:
-                    self.state.queue_in.get_nowait()
-                    self.state.queue_in.task_done()
-                    drained += 1
-                except asyncio.QueueEmpty:
-                    break
+            drained = self._drain_queue()
             logger.debug(
                 f"录音任务被取消，已排空队列残留 {drained} 条，任务ID: {self.task_id}"
             )
+            # 取消即终结本地尝试：迟到结果回来时已无所有权，不会交付
+            if self.task_id and not self._send_failed:
+                finalize = getattr(self.state, 'finalize_attempt', None)
+                if finalize is not None:
+                    finalize(self.task_id, 'cancelled')
             raise
 
         except Exception as e:

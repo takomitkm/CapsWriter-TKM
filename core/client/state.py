@@ -32,6 +32,9 @@ _theme = Theme({
 })
 console = Console(highlight=False, soft_wrap=True, theme=_theme)
 
+# 终结尝试记录上限（长跑进程不无限增长）
+_ATTEMPT_OUTCOME_LIMIT = 256
+
 
 @dataclass
 class ClientState:
@@ -69,23 +72,77 @@ class ClientState:
     # 最近一次输出内容（如果是 LLM 润色，则是润色结果；否则是原始识别结果）
     last_output_text: Optional[str] = None
 
-    # 终态所有权：task_id -> (generation, window_id)。在 ShortcutTask.launch 注册，
-    # ResultProcessor 消费 final 前校验；迟到/串窗结果一律不交付。
+    # 终态所有权：task_id -> (generation, window_id, connection_generation)。
+    # 在 ShortcutTask.launch 注册，ResultProcessor 消费 final 前校验；
+    # 迟到/串窗/旧连接结果一律不交付。
     pending_tasks: Dict[str, tuple] = field(default_factory=dict)
     # 已消费的终态集合：(task_id, generation)，有限期限 tombstone，防重复交付
     final_tombstones: set = field(default_factory=set)
+    # 连接代次：每建立一条新连接递增。旧连接上未完成的尝试一律作废，
+    # 新连接不接续旧段，旧连接迟到结果不能影响新任务。
+    connection_generation: int = 0
+    # 已终结尝试（取消/超时/断线/发送失败）的终态记录，task_id -> 原因。
+    # 同时作为 tombstone：被终结的 task_id 不允许再次注册。
+    attempt_outcomes: Dict[str, str] = field(default_factory=dict)
 
-    def register_pending(self, task_id: str, generation: int, window_id: str = '') -> None:
-        """注册一次录音尝试的所有权（客户端会话代次 + 目标窗口）。"""
-        self.pending_tasks[task_id] = (generation, window_id)
+    def register_pending(self, task_id: str, generation: int, window_id: str = '') -> bool:
+        """注册一次录音尝试的所有权（会话代次 + 目标窗口 + 连接代次）。
+
+        Returns:
+            True = 注册成功；False = 该 task_id 已被终结，拒绝复活。
+        """
+        if task_id in self.attempt_outcomes:
+            return False
+        # 重复登记（launch 预登记 + recorder 自登记）必须沿用首次登记时的
+        # 连接代次，否则中途重连会把旧尝试“挂”到新连接上（等于接续旧段）。
+        existing = self.pending_tasks.get(task_id)
+        if existing is not None and len(existing) > 2:
+            connection_generation = existing[2]
+        else:
+            connection_generation = self.connection_generation
+        self.pending_tasks[task_id] = (generation, window_id, connection_generation)
         self.final_tombstones = {
             t for t in self.final_tombstones if t[0] != task_id
         }
+        return True
 
     def owns_task(self, task_id: str, generation: int) -> bool:
-        """该 task_id 当前代次是否归本客户端所有。"""
+        """该 task_id 当前代次是否归本客户端（且属于当前连接）所有。"""
         entry = self.pending_tasks.get(task_id)
-        return entry is not None and entry[0] == generation
+        if entry is None or entry[0] != generation:
+            return False
+        # 兼容旧式两元组 pending（外部直接塞入的测试/旧数据）
+        conn_generation = entry[2] if len(entry) > 2 else self.connection_generation
+        return conn_generation == self.connection_generation
+
+    def finalize_attempt(self, task_id: Optional[str], outcome: str) -> bool:
+        """立即终结本地尝试：撤销所有权并记录原因，迟到结果不再可能交付。
+
+        Returns:
+            True = 该 task_id 之前确实有未完成的所有权。
+        """
+        if not task_id:
+            return False
+        existed = self.pending_tasks.pop(task_id, None) is not None
+        self.attempt_outcomes[task_id] = outcome
+        # 长跑进程里不无限增长：只保留最近一批终结记录
+        while len(self.attempt_outcomes) > _ATTEMPT_OUTCOME_LIMIT:
+            self.attempt_outcomes.pop(next(iter(self.attempt_outcomes)))
+        return existed
+
+    def invalidate_attempts(self, outcome: str) -> int:
+        """作废当前所有未完成尝试（断线/退出），返回受影响的尝试数。"""
+        count = 0
+        for task_id in list(self.pending_tasks):
+            if self.finalize_attempt(task_id, outcome):
+                count += 1
+        return count
+
+    def begin_connection(self) -> int:
+        """建立新连接：连接代次递增，并作废旧连接上所有未完成尝试。"""
+        self.connection_generation += 1
+        self.invalidate_attempts('disconnected')
+        return self.connection_generation
 
     def consume_final(self, task_id: str, generation: int) -> bool:
         """尝试消费终态：仅持有所有权且未消费过时成功（at-most-once）。"""
@@ -136,6 +193,8 @@ class ClientState:
         self.audio_files.clear()
         self.pending_tasks.clear()
         self.final_tombstones.clear()
+        self.attempt_outcomes.clear()
+        self.connection_generation = 0
 
         logger.debug("客户端状态重置完成")
 
