@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 宿主界面与 IME 共用的视图 ID。用真实资源 ID，避免代码里硬编码数字
+     （硬编码值不在资源表内时，ViewRootImpl 每次刷新都打 Invalid ID）。 -->
+<resources>
+    <item name="host_input" type="id" />
+    <item name="ime_status" type="id" />
+    <item name="ime_mode" type="id" />
+    <item name="ime_talk" type="id" />
+    <item name="ime_import" type="id" />
+    <item name="ime_demo" type="id" />
+</resources>
