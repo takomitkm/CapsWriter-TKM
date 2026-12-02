@@ -118,8 +118,10 @@ python core\server\engines\firedasr_onnx\chain\fetch_assets.py --graph mixed
 `crispasr.exe` 每跑一次都要重新加载 2,506,723,200 B 的 q8_0 GGUF，本机实测冷
 30.6 s、热 8.6 s，语音输入等不起。`--server` 把模型只加载一次，之后每个请求只做
 推理，16.45 s 音频实测 3.1 s。适配器用随机空闲端口在 `127.0.0.1` 上起服务、
-轮询 `/health` 等就绪、把 PCM 包成 WAV 以 multipart POST 给 `/inference`，
-只用标准库，不额外依赖 HTTP 包。
+轮询 `/health`（必须 `status=ok` 且有 `backend`）等就绪、把 PCM 包成 WAV 以
+multipart POST 给 `/v1/audio/transcriptions`（`response_format=json`）；
+旧版本没有该路由（HTTP 404/405/501）时回退 `/inference`。只用标准库，
+不额外依赖 HTTP 包。
 
 服务被强杀时 CrispASR 会变成孤儿进程继续占着显存，所以适配器会把 PID 写进
 `logs/crispasr_qwen3_server.pid`，下次启动按 PID 加镜像名条件收尾；服务意外消失时

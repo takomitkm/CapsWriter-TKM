@@ -5,8 +5,10 @@
 CLI 每跑一次都要重新加载 2.51 GB（q8_0，2,506,723,200 B）的 qwen3 GGUF
 （本机实测冷 30.6 s / 热 8.6 s），
 语音输入等不起。`crispasr.exe --server` 把模型只加载一次，之后每次 POST 只做推理
-（16.45 s 音频实测 3.1 s）。这里用标准库 urllib 说话，不额外依赖任何 HTTP 包。
+（16.45 s 音频实测 3.1 s）。这里用标准库 http.client 说话，不额外依赖任何 HTTP 包；
+优先走 v0.8.37 文档化的 `/v1/audio/transcriptions`，旧版本没有该路由时回退 `/inference`。
 """
+import http.client
 import io
 import json
 import os
@@ -14,8 +16,6 @@ import socket
 import subprocess
 import threading
 import time
-import urllib.error
-import urllib.request
 import uuid
 import wave
 from pathlib import Path
@@ -26,11 +26,61 @@ from .. import logger
 
 IS_WIN = os.name == "nt"
 ROOT = Path(__file__).resolve().parents[4]
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+# 网络预算与端点（CrispASR v0.8.37 已文档化 /v1/audio/transcriptions）。
+CONNECT_TIMEOUT = 1.0            # 建连上限；响应等待另算，不能把长推理误杀
+SEND_TIMEOUT = 5.0              # 单次写请求体上限（本地 loopback 足够）
+HEALTH_TIMEOUT = 2.0            # /health 总期限
+MAX_RESPONSE_BYTES = 8 << 20    # 单次响应体上限（转写文本远小于此）
+READ_CHUNK = 64 * 1024
+HEALTH_POLL_INTERVAL = 0.25
+RETRY_BACKOFF = (1.0, 2.0, 4.0)
+MAX_RETRIES = 3
+TRANSCRIPTIONS_PATH = "/v1/audio/transcriptions"
+LEGACY_INFERENCE_PATH = "/inference"
 
 
 class CrispAsrError(RuntimeError):
-    pass
+    """客户端错误基类；category 供上层区分是否值得显式重试。"""
+    category = "error"
+    retryable = False
+
+
+class CrispAsrConnectError(CrispAsrError):
+    """建连失败（请求还没发出去），显式重试是安全的。"""
+    category = "connect"
+    retryable = True
+
+
+class CrispAsrTimeoutError(CrispAsrError):
+    """超时或响应中断：POST 可能已被算过，结果不明，不自动重发。"""
+    category = "timeout"
+    retryable = False
+
+
+class CrispAsrHTTPError(CrispAsrError):
+    category = "http"
+    retryable = False
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = int(status)
+
+
+class CrispAsrPermanentError(CrispAsrHTTPError):
+    """4xx：请求本身永久错误，重发同一请求不会好。"""
+    category = "http_permanent"
+
+
+class CrispAsrUnavailableError(CrispAsrHTTPError):
+    """5xx：服务暂时不可用，可有限退避重试。"""
+    category = "http_unavailable"
+    retryable = True
+
+
+class CrispAsrProtocolError(CrispAsrError):
+    """响应不是可用的 CrispASR JSON（坏 JSON / 坏 UTF-8 / 缺 text / 超尺寸）。"""
+    category = "protocol"
 
 
 def _wav_bytes(pcm, sr: int) -> bytes:
@@ -57,6 +107,8 @@ class CrispAsrServerClient:
         self._pid_path = ROOT / "logs" / "crispasr_qwen3_server.pid"
         # 连续超时计数：用于判断服务是否卡死需要重启
         self._consecutive_timeouts = 0
+        # None = 还没定端点（先试文档化的新端点）；已定则记住成功/回退的那条
+        self._endpoint = None
 
     # ---------- 生命周期 ----------
     @staticmethod
@@ -104,6 +156,8 @@ class CrispAsrServerClient:
                 raise CrispAsrError(f"Qwen3-ASR 缺件：{p}")
         self._kill_stale()
         self._port = self._free_port()
+        # 新进程重新探测端点（旧版本升级/降级后都不会卡在过期的选择上）
+        self._endpoint = None
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log = open(self._log_path, "a", encoding="utf-8", errors="replace")
         self._log.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} start port={self._port} =====\n")
@@ -120,28 +174,42 @@ class CrispAsrServerClient:
         except Exception:
             pass
 
-        deadline = time.time() + (timeout or c.start_timeout)
+        start_timeout = timeout or c.start_timeout
+        deadline = time.monotonic() + start_timeout
+        try:
+            info = self._await_ready(deadline, start_timeout)
+        except CrispAsrError:
+            self.close(force=True)
+            raise
+        logger.info(f"Qwen3-ASR 服务就绪：{info.get('backend')} "
+                    f"model={Path(c.model_path).name} port={self._port}")
+        if c.warmup:
+            self._warmup()
+        return info
+
+    def _await_ready(self, deadline: float, start_timeout: float = None) -> dict:
+        """轮询 /health 直到 status=ok 且有 backend；任意可解码字典不算就绪。"""
+        if start_timeout is None:
+            start_timeout = float(getattr(self.cfg, "start_timeout", 0) or 0)
+        last = None
         while True:
-            if self._proc.poll() is not None:
-                rc = self._proc.returncode
-                self.close(force=True)
-                raise CrispAsrError(f"CrispASR 服务启动即退出 rc={rc}"
+            if self._proc is not None and self._proc.poll() is not None:
+                raise CrispAsrError(f"CrispASR 服务启动即退出 rc={self._proc.returncode}"
                                     f"（日志：{self._log_path}）")
-            if time.time() > deadline:
-                self.close(force=True)
-                raise CrispAsrError(f"CrispASR 服务 {timeout or c.start_timeout}s 内没就绪"
-                                    f"（日志：{self._log_path}）")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                detail = f"；最后错误：{last}" if last is not None else ""
+                raise CrispAsrError(f"CrispASR 服务 {start_timeout}s 内没就绪"
+                                    f"（日志：{self._log_path}{detail}）")
             try:
-                body = self._get("/health", timeout=1.0)
-                info = json.loads(body.decode("utf-8"))
-            except Exception:
-                time.sleep(0.25)
-                continue
-            logger.info(f"Qwen3-ASR 服务就绪：{info.get('backend')} "
-                        f"model={Path(c.model_path).name} port={self._port}")
-            if c.warmup:
-                self._warmup()
-            return info
+                info = self._health(min(HEALTH_TIMEOUT, remaining))
+                if self._health_ok(info):
+                    return info
+                last = "health 未报告 status=ok/backend"
+            except CrispAsrError as ex:
+                last = f"{ex.category}: {ex}"
+            time.sleep(min(HEALTH_POLL_INTERVAL,
+                           max(0.05, deadline - time.monotonic())))
 
     def _warmup(self):
         t0 = time.time()
@@ -164,40 +232,224 @@ class CrispAsrServerClient:
             self.start()
 
     # ---------- HTTP ----------
-    def _get(self, path: str, timeout: float = 2.0) -> bytes:
-        url = f"http://127.0.0.1:{self._port}{path}"
-        with _OPENER.open(url, timeout=timeout) as r:
-            return r.read()
+    def _headers(self, extra=None) -> dict:
+        headers = {"Accept": "application/json", "Connection": "close"}
+        token = str(getattr(self.cfg, "api_key", "") or "").strip()
+        if token:
+            # 只发头，不写日志；异常消息里也不带 header
+            headers["Authorization"] = f"Bearer {token}"
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def _get(self, path: str, timeout: float = HEALTH_TIMEOUT) -> bytes:
+        _, raw = self._http_exchange("GET", path, timeout=timeout)
+        return raw
+
+    def _health(self, timeout: float = HEALTH_TIMEOUT) -> dict:
+        raw = self._get("/health", timeout)
+        try:
+            info = json.loads(raw.decode("utf-8"))
+        except UnicodeDecodeError as ex:
+            raise CrispAsrProtocolError(
+                f"CrispASR /health 不是合法 UTF-8（{ex.reason} @ {ex.start}）") from ex
+        except json.JSONDecodeError as ex:
+            raise CrispAsrProtocolError("CrispASR /health 不是合法 JSON") from ex
+        if not isinstance(info, dict):
+            raise CrispAsrProtocolError("CrispASR /health 顶层不是对象")
+        return info
+
+    @staticmethod
+    def _health_ok(info) -> bool:
+        """status=ok 且 backend 非空才算就绪（v0.8.37 的 /health 契约）。"""
+        if not isinstance(info, dict):
+            return False
+        status = info.get("status")
+        if not isinstance(status, str) or status.strip().lower() != "ok":
+            return False
+        backend = info.get("backend")
+        if isinstance(backend, str):
+            return bool(backend.strip())
+        return bool(backend)
+
+    def _http_exchange(self, method: str, path: str, body: bytes = None,
+                       timeout: float = HEALTH_TIMEOUT, headers=None):
+        """一次 HTTP 交换：建连 1 s，其余（发送/等响应/读体）服从同一个硬期限。"""
+        deadline = time.monotonic() + timeout
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CrispAsrTimeoutError("CrispASR 请求超时（结果不明）")
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", self._port, timeout=min(CONNECT_TIMEOUT, remaining))
+        try:
+            try:
+                conn.connect()
+            except TimeoutError as ex:
+                raise CrispAsrConnectError("连接 CrispASR 超时（未发出请求）") from ex
+            except http.client.HTTPException as ex:
+                raise CrispAsrConnectError(
+                    f"连接 CrispASR 协议错误：{type(ex).__name__}") from ex
+            except OSError as ex:      # ConnectionRefusedError 等
+                raise CrispAsrConnectError(f"连不上 CrispASR 服务：{ex}") from ex
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CrispAsrTimeoutError("CrispASR 建连后已超过期限（结果不明）")
+            try:
+                conn.sock.settimeout(min(SEND_TIMEOUT, remaining))
+                conn.request(method, path, body=body, headers=self._headers(headers))
+            except TimeoutError as ex:
+                raise CrispAsrTimeoutError("发送 CrispASR 请求超时（结果不明）") from ex
+            except http.client.HTTPException as ex:
+                # 请求体可能已部分发出，保守地当"结果不明"，不自动重发
+                raise CrispAsrTimeoutError(
+                    f"CrispASR 发送中断（结果不明）：{type(ex).__name__}") from ex
+            except OSError as ex:
+                # 建连已成功；写失败时服务端可能已收到一部分请求，结果不明
+                raise CrispAsrTimeoutError(
+                    f"CrispASR 发送中断（结果不明）：{ex}") from ex
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CrispAsrTimeoutError("CrispASR 等待响应超时（结果不明）")
+            conn.sock.settimeout(max(0.05, remaining))
+            try:
+                resp = conn.getresponse()
+            except TimeoutError as ex:
+                raise CrispAsrTimeoutError("CrispASR 等待响应超时（结果不明）") from ex
+            except http.client.HTTPException as ex:
+                raise CrispAsrTimeoutError(
+                    f"CrispASR 响应中断（结果不明）：{type(ex).__name__}") from ex
+            except OSError as ex:
+                raise CrispAsrTimeoutError(
+                    f"CrispASR 响应中断（结果不明）：{ex}") from ex
+            try:
+                if not 200 <= resp.status < 300:
+                    raise self._status_error(resp)
+                return resp.status, self._read_limited(resp, deadline)
+            finally:
+                resp.close()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _status_error(resp):
+        status = int(resp.status)
+        reason = str(resp.reason or "").strip()
+        if 300 <= status < 400:
+            # 明确不跟随重定向：loopback 服务没有任何合法的 3xx 用途
+            return CrispAsrProtocolError(
+                f"HTTP {status}: CrispASR 返回重定向，客户端不跟随")
+        if 400 <= status < 500:
+            return CrispAsrPermanentError(status, f"HTTP {status} {reason}".strip())
+        if 500 <= status < 600:
+            return CrispAsrUnavailableError(status, f"HTTP {status} {reason}".strip())
+        return CrispAsrProtocolError(f"HTTP {status}: 意外的响应状态")
+
+    @staticmethod
+    def _read_limited(resp, deadline: float) -> bytes:
+        declared = resp.getheader("Content-Length")
+        expected = None
+        if declared is not None:
+            try:
+                expected = int(declared)
+            except ValueError:
+                raise CrispAsrProtocolError("CrispASR 响应 Content-Length 非法") from None
+            if expected < 0 or expected > MAX_RESPONSE_BYTES:
+                raise CrispAsrProtocolError(
+                    f"CrispASR 响应声明 {expected} 字节，超过上限 "
+                    f"{MAX_RESPONSE_BYTES}")
+        chunks = []
+        total = 0
+        while True:
+            if time.monotonic() > deadline:
+                raise CrispAsrTimeoutError("CrispASR 响应超时（结果不明）")
+            try:
+                chunk = resp.read1(READ_CHUNK)
+            except TimeoutError as ex:
+                raise CrispAsrTimeoutError("CrispASR 响应超时（结果不明）") from ex
+            except http.client.HTTPException as ex:
+                raise CrispAsrTimeoutError(
+                    f"CrispASR 响应中断（结果不明）：{type(ex).__name__}") from ex
+            except OSError as ex:
+                raise CrispAsrTimeoutError(
+                    f"CrispASR 响应中断（结果不明）：{ex}") from ex
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_RESPONSE_BYTES:
+                raise CrispAsrProtocolError(
+                    f"CrispASR 响应超过上限 {MAX_RESPONSE_BYTES} 字节")
+            chunks.append(chunk)
+        if expected is not None and total < expected:
+            raise CrispAsrTimeoutError(
+                f"CrispASR 响应只收到 {total}/{expected} 字节（结果不明）")
+        return b"".join(chunks)
 
     def _post_wav(self, wav: bytes, timeout: float) -> dict:
+        """POST 一段 WAV：优先新端点，404/405/501 时回退旧 /inference。"""
+        deadline = time.monotonic() + timeout
+        path = self._endpoint or TRANSCRIPTIONS_PATH
+        try:
+            data = self._post_once(path, wav, deadline)
+        except CrispAsrHTTPError as ex:
+            if path == TRANSCRIPTIONS_PATH and ex.status in (404, 405, 501):
+                logger.info(f"CrispASR {TRANSCRIPTIONS_PATH} 不可用"
+                            f"（HTTP {ex.status}），回退 {LEGACY_INFERENCE_PATH}")
+                path = LEGACY_INFERENCE_PATH
+                data = self._post_once(path, wav, deadline)
+            else:
+                raise
+        self._endpoint = path
+        return data
+
+    def _post_once(self, path: str, wav: bytes, deadline: float) -> dict:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CrispAsrTimeoutError("CrispASR 请求超时（结果不明）")
         boundary = "----crispasr" + uuid.uuid4().hex
-        body = io.BytesIO()
-        body.write(f"--{boundary}\r\n".encode())
-        body.write(b'Content-Disposition: form-data; name="file"; filename="audio.wav"\r\n')
-        body.write(b"Content-Type: audio/wav\r\n\r\n")
-        body.write(wav)
-        body.write(f"\r\n--{boundary}--\r\n".encode())
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{self._port}/inference", data=body.getvalue(),
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-            method="POST")
+        parts = []
+        if path == TRANSCRIPTIONS_PATH:
+            parts.append((f"--{boundary}\r\n"
+                          'Content-Disposition: form-data; name="response_format"'
+                          "\r\n\r\n"
+                          "json\r\n").encode())
+        parts.append((f"--{boundary}\r\n"
+                      'Content-Disposition: form-data; name="file"; filename="audio.wav"'
+                      "\r\n"
+                      "Content-Type: audio/wav\r\n\r\n").encode())
+        parts.append(wav)
+        parts.append(f"\r\n--{boundary}--\r\n".encode())
+        _, raw = self._http_exchange(
+            "POST", path, body=b"".join(parts), timeout=max(0.05, remaining),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        return self._parse_transcription(raw, path)
+
+    @staticmethod
+    def _parse_transcription(raw: bytes, path: str) -> dict:
         try:
-            with _OPENER.open(req, timeout=timeout) as r:
-                raw = r.read()
-        except urllib.error.HTTPError as ex:
-            detail = ex.read().decode("utf-8", "replace")[:500]
-            raise CrispAsrError(f"HTTP {ex.code}: {detail}")
-        except urllib.error.URLError as ex:
-            raise CrispAsrError(f"连不上 CrispASR 服务：{ex.reason}")
-        try:
-            return json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8"))
         except UnicodeDecodeError as ex:
+            if path != LEGACY_INFERENCE_PATH:
+                raise CrispAsrProtocolError(
+                    f"CrispASR 响应不是合法 UTF-8（{ex.reason} @ {ex.start}）") from ex
             # /inference 的 segments[].tokens[].text 是逐 token 的字节片段，byte-level BPE 会把
             # 一个汉字的 3 个 UTF-8 字节拆到相邻 token 里，响应体因此整体非法 UTF-8；
             # 顶层 text 与 /v1/audio/transcriptions 都不受影响。
-            logger.warning(f"CrispASR 响应非法 UTF-8（{ex.reason} @ {ex.start}），"
-                           f"改用 replace 解析")
-            return json.loads(raw.decode("utf-8", "replace"))
+            logger.warning("CrispASR /inference 响应含非法 UTF-8（token 片段），"
+                           "按 replace 解析")
+            try:
+                data = json.loads(raw.decode("utf-8", "replace"))
+            except json.JSONDecodeError as ex2:
+                raise CrispAsrProtocolError("CrispASR 响应不是合法 JSON") from ex2
+        except json.JSONDecodeError as ex:
+            raise CrispAsrProtocolError("CrispASR 响应不是合法 JSON") from ex
+        if not isinstance(data, dict):
+            raise CrispAsrProtocolError("CrispASR 响应顶层不是对象")
+        # 顶层 text 坏必须报错：不能靠"换个端点再试"把它吞掉
+        if not isinstance(data.get("text"), str):
+            raise CrispAsrProtocolError("CrispASR 响应缺少字符串顶层 text")
+        return data
 
     def _probe_healthy(self) -> bool:
         """探测服务是否还在正常响应（卡死时 /health 也会超时）"""
@@ -205,9 +457,8 @@ class CrispAsrServerClient:
             with self._lock:
                 if not self._alive():
                     return False
-                self._get("/health", timeout=2.0)
-            return True
-        except Exception:
+                return self._health_ok(self._health(timeout=HEALTH_TIMEOUT))
+        except CrispAsrError:
             return False
 
     def _restart_service(self) -> None:
@@ -217,48 +468,48 @@ class CrispAsrServerClient:
             self.close(force=True)
             self.start()
 
-    def request(self, pcm, sr, timeout=None, retries=1):
+    def request(self, pcm, sr, timeout=None, retries=0):
         """向 CrispASR 发一次推理请求。
 
-        本机实测（2026-11-21）：CrispASR 会偶发卡住，一段 2~4 秒的语音
-        服务端要算 80~211 秒，客户端等到上限就报"识别失败"。这种卡顿是
-        瞬时且会自愈的（事后重放同一段音频 1 秒就出结果），所以这里：
-          1) 把超时上限从 30+4×时长 放宽到 60+8×时长；
-          2) 超时后自动重试一次；
-          3) 重试前先探活，服务无响应（或连续超时）就直接重启它。
+        默认 retries=0：POST 失败一律不自动重发——超时/响应中断可能已经消耗了
+        服务端算力，4xx/协议错误重发也不会好。只有调用方显式给 retries 时，才对
+        "建连失败（请求还没发出去）"和"503 暂时不可用"做有限退避（1/2/4 s，
+        一次恢复周期最多三次）。失败原样抛给上层，由用户决定是否再试。
+
+        服务进程真的死了（ensure() 发现 poll() 非空）仍会在下一次请求前重新拉起；
+        连续两次超时则重启服务，避免卡死状态一直占着显存。
         """
         dur = len(pcm) / max(1, int(sr))
         limit = timeout or (60.0 + 8.0 * dur)
         wav = _wav_bytes(pcm, int(sr))
-        attempt = 0
-        while True:
+        retries = min(max(int(retries), 0), MAX_RETRIES)
+        for attempt in range(retries + 1):
             try:
                 with self._lock:
                     self.ensure()
-                    t0 = time.time()
+                    t0 = time.monotonic()
                     data = self._post_wav(wav, limit)
-                    total = time.time() - t0
+                    total = time.monotonic() - t0
                 self._consecutive_timeouts = 0
-                text = (data.get("text") or "").strip()
+                text = data["text"].strip()
                 return {
                     "text": text,
                     "audio_s": float(data.get("duration") or dur),
                     "segments": data.get("segments") or [],
                     "ms": {"total": round(total, 3)},
                 }
-            except (TimeoutError, CrispAsrError) as ex:
-                self._consecutive_timeouts += 1
+            except CrispAsrError as ex:
+                if isinstance(ex, CrispAsrTimeoutError):
+                    self._consecutive_timeouts += 1
+                else:
+                    self._consecutive_timeouts = 0
                 logger.warning(
                     f"CrispASR 请求失败（第 {attempt + 1} 次，"
-                    f"{type(ex).__name__}: {ex}）")
-                if attempt < retries:
-                    attempt += 1
-                    if self._probe_healthy():
-                        logger.warning("CrispASR 服务仍在响应，直接重试该请求")
-                    else:
-                        logger.warning("CrispASR 服务无响应，重启后再重试")
-                        self._restart_service()
-                    time.sleep(1.0)
+                    f"{ex.category}: {ex}）")
+                if attempt < retries and ex.retryable:
+                    delay = RETRY_BACKOFF[min(attempt, len(RETRY_BACKOFF) - 1)]
+                    if delay > 0:
+                        time.sleep(delay)
                     continue
                 # 重试用尽：连续超时说明服务卡死，重启它以便下次可用
                 if self._consecutive_timeouts >= 2:
@@ -268,6 +519,7 @@ class CrispAsrServerClient:
                     except Exception as ex2:
                         logger.error(f"重启 CrispASR 服务失败: {ex2}")
                 raise
+        raise CrispAsrError("CrispASR 重试循环异常结束")
 
     def close(self, force=False):
         proc, log = self._proc, self._log
