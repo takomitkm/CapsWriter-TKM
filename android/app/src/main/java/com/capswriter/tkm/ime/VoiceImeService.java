@@ -1,13 +1,5 @@
 package com.capswriter.tkm.ime;
 
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.IOException;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-
 import android.content.Intent;
 import android.inputmethodservice.InputMethodService;
 import android.os.Handler;
@@ -21,63 +13,99 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import com.capswriter.tkm.ime.asr.ModelInstaller;
+import com.capswriter.tkm.ime.asr.OfflineAsrEngine;
 import com.capswriter.tkm.ime.asr.ServerConfig;
 import com.capswriter.tkm.ime.asr.ServerConfigStore;
 import com.capswriter.tkm.ime.audio.AudioAccumulator;
 import com.capswriter.tkm.ime.audio.AudioCapture;
 import com.capswriter.tkm.ime.audio.AudioPathPolicy;
 import com.capswriter.tkm.ime.audio.AudioQuality;
+import com.capswriter.tkm.ime.audio.PcmConverter;
 import com.capswriter.tkm.ime.net.SocketManager;
 import com.capswriter.tkm.ime.net.V2Protocol;
 import com.capswriter.tkm.ime.permission.MicPermissionState;
 import com.capswriter.tkm.ime.permission.PermissionActivity;
 import com.capswriter.tkm.ime.permission.PermissionStore;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 /**
- * D1 语音输入法：录音 + LAN v2 识别。
+ * 语音输入法：一套录音栈 + 两个识别后端。
  *
- * 交互契约：
- *  - **按住说话**：只有「IME 可见 + 焦点有效 + 用户明确按住」三者同时成立
- *    才会启动 {@link AudioCapture}；松手结束并送识别；
- *  - **会话失效**：onStartInput / onFinishInput / 窗口隐藏 / 权限被撤销 /
- *    触摸 ACTION_CANCEL 都会立刻停录音、取消服务端任务、丢弃迟到的识别文本。
- *    失效判定复用 {@link CommitGuard} 的代次机制（{@link CommitGuard#invalidatePending()}）；
- *  - **权限**：运行时权限由可见 Activity（{@link PermissionActivity}）请求；
- *    拒绝/撤销都有明示状态；**不会自动切到 SpeechRecognizer**；
- *  - **音频**：默认只在内存里（{@code pendingAudio}），不写共享目录；
- *    可选的调试落盘只允许写应用私有目录，且要过 {@link AudioPathPolicy}；
- *  - **首版上限**：30 秒，从首帧起计。
+ * <p>录音（采集 / 采样率回退 / 重采样 / 质量分类 / 30 秒上限）只有一套：
+ * {@link AudioCapture} + {@link AudioAccumulator}。识别后端按当前模式二选一：
+ * <ul>
+ *   <li><b>局域网</b>：{@link SocketManager} 走 capswriter-asr.v2，音频以 f32le 分块上传；</li>
+ *   <li><b>本地</b>：{@link OfflineAsrEngine}（sherpa-onnx SenseVoice），音频在设备上识别。</li>
+ * </ul>
+ * 两个后端共用同一个提交契约（{@link CommitGuard}：代次 / 密码框 / 禁止个性化学习），
+ * 都遵守「一次提交、失败不重试、会话失效即丢弃迟到结果」。
+ *
+ * <p>交互契约：
+ * <ul>
+ *   <li><b>按住说话</b>：只有「IME 可见 + 焦点有效 + 用户明确按住」三者同时成立才启动采集；</li>
+ *   <li><b>会话失效</b>：onStartInput / onFinishInput / 窗口隐藏 / 权限被撤销 / 触摸
+ *       ACTION_CANCEL 都会立刻停录音、取消在途任务、丢弃迟到结果；</li>
+ *   <li><b>权限</b>：运行时权限由可见 Activity（{@link PermissionActivity}）请求；
+ *       拒绝/撤销都有明示状态；不会自动切到 SpeechRecognizer；</li>
+ *   <li><b>音频</b>：默认只在内存里，不写共享目录；调试落盘只允许应用私有目录。</li>
+ * </ul>
  */
 public class VoiceImeService extends InputMethodService {
 
     private static final String TAG = "CapsWriterIME";
 
-    /** 每次送识别的音频块大小（样本数，16kHz 下约 0.5 秒）。 */
+    /** 每次送局域网的音频块大小（样本数，16kHz 下约 0.5 秒）。 */
     private static final int CHUNK_SAMPLES = 8000;
 
+    /** 识别后端。 */
+    private enum Backend {
+        /** 局域网 v2（PC 端识别）。 */
+        LAN,
+        /** 端侧离线（sherpa-onnx SenseVoice）。 */
+        LOCAL
+    }
+
     private TextView statusView;
+    private Button modeButton;
     private Button talkButton;
+    private Button importButton;
+    private Button demoButton;
 
-    // 提交守卫（代次/密码/禁止个性化学习）。纯逻辑部分在 CommitGuard，单测覆盖。
+    private Backend backend = Backend.LAN;
+
     private final CommitGuard guard = new CommitGuard();
+    private final Handler main = new Handler(Looper.getMainLooper());
 
-    // 麦克风权限状态（明示状态）。纯逻辑部分在 MicPermissionState，单测覆盖。
+    // 权限状态（明示状态）。纯逻辑在 MicPermissionState，单测覆盖。
     private final MicPermissionState permissionState = new MicPermissionState();
 
-    private final Handler main = new Handler(Looper.getMainLooper());
     private ExecutorService ioExecutor;
-
     private AudioCapture capture;
     private SocketManager socket;
 
     /** 本次录音对应的代次；结果回来时必须仍然匹配，否则丢弃。 */
     private int sessionGeneration = -1;
-    /** 已发出、等待结果的任务：task id -> 录音时的代次。 */
+    /** 已发出、等待结果的局域网任务：task id -> 录音时的代次。 */
     private final Map<String, Integer> pendingTasks = new HashMap<>();
     /** 正在录音。 */
     private boolean recording;
     /** 录音期间的音频（只在内存；麦克风线程写、主线程读，类内已同步）。 */
     private final AudioAccumulator pendingAudio = new AudioAccumulator();
+
+    private final ModelInstaller.Listener modelListener = (state, detail) ->
+            main.post(() -> {
+                if (statusView != null && !recording && backend == Backend.LOCAL) {
+                    statusView.setText(stateText(state, detail));
+                }
+            });
 
     @Override
     public void onCreate() {
@@ -87,12 +115,16 @@ public class VoiceImeService extends InputMethodService {
             t.setDaemon(true);
             return t;
         });
+        OfflineRuntime.installer(this).addListener(modelListener);
+        OfflineRuntime.verifyOnceAsync(this);
     }
 
     @Override
     public void onDestroy() {
+        OfflineRuntime.installer(this).removeListener(modelListener);
         stopCaptureAndCancelTask();
         closeSocket();
+        OfflineRuntime.releaseEngine();
         if (ioExecutor != null) {
             ioExecutor.shutdownNow();
         }
@@ -107,18 +139,22 @@ public class VoiceImeService extends InputMethodService {
         root.setPadding(pad, pad, pad, pad);
 
         statusView = new TextView(this);
-        statusView.setText(R.string.ime_hint);
         statusView.setTextSize(16);
         root.addView(statusView, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // 识别方式切换：局域网 / 本地
+        modeButton = new Button(this);
+        root.addView(modeButton, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(56)));
+        modeButton.setOnClickListener(v -> toggleBackend());
 
         // 按住说话：只有 ACTION_DOWN 才可能启动录音，ACTION_UP 结束，
         // ACTION_CANCEL（手指滑走/窗口消失）取消并丢弃本次结果。
         talkButton = new Button(this);
         talkButton.setText(R.string.ime_talk);
-        int btnH = (int) (120 * getResources().getDisplayMetrics().density);
         root.addView(talkButton, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, btnH));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(120)));
         talkButton.setOnTouchListener(new View.OnTouchListener() {
             @Override
             public boolean onTouch(View v, MotionEvent event) {
@@ -138,18 +174,61 @@ public class VoiceImeService extends InputMethodService {
             }
         });
 
-        // 演示提交：保留 D1 的「一次提交」契约回归路径（不需要服务端）。
-        Button demoButton = new Button(this);
+        // 导入离线模型：只在本地模式有意义，但始终可见（切模式不必重建视图）。
+        importButton = new Button(this);
+        importButton.setText("导入模型");
+        root.addView(importButton, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(56)));
+        importButton.setOnClickListener(v -> openModelImport());
+
+        // 演示提交：保留 D1 的「一次提交」契约回归路径（不需要任何后端）。
+        demoButton = new Button(this);
         demoButton.setText(R.string.ime_demo);
         root.addView(demoButton, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
-        demoButton.setOnClickListener(v -> {
-            int generation = guard.currentGeneration();
-            commitOnce("测试语音输入", generation);
-        });
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        demoButton.setOnClickListener(v -> submitDemo());
 
+        refreshPermissionState();
+        updateModeButton();
+        updateStatus();
         return root;
+    }
+
+    private int dp(int value) {
+        return (int) (value * getResources().getDisplayMetrics().density);
+    }
+
+    private static String stateText(ModelInstaller.State state, String detail) {
+        switch (state) {
+            case INSTALLED:
+                return "模型已就绪：" + detail;
+            case VERIFYING:
+                return "模型校验中：" + detail;
+            case ROLLING_BACK:
+                return "模型回滚中：" + detail;
+            case NOT_INSTALLED:
+            default:
+                return "未安装模型：点「导入模型」选择 model.int8.onnx / tokens.txt / manifest";
+        }
+    }
+
+    private void toggleBackend() {
+        if (recording) {
+            updateStatus("录音中不能切换识别方式");
+            return;
+        }
+        backend = backend == Backend.LAN ? Backend.LOCAL : Backend.LAN;
+        // 切后端 = 旧会话作废：在途结果不得再提交
+        invalidateSession("切换识别方式");
+        updateModeButton();
+        updateStatus();
+    }
+
+    private void updateModeButton() {
+        if (modeButton != null) {
+            modeButton.setText(backend == Backend.LAN ? "识别方式：局域网（点击切换）"
+                    : "识别方式：本地（点击切换）");
+        }
     }
 
     // -- 输入会话生命周期 --------------------------------------------------
@@ -195,6 +274,12 @@ public class VoiceImeService extends InputMethodService {
         updateStatus();
     }
 
+    private void openModelImport() {
+        Intent intent = new Intent(this, ModelImportActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        startActivity(intent);
+    }
+
     // -- 录音交互 ----------------------------------------------------------
 
     private void onTalkDown() {
@@ -220,11 +305,19 @@ public class VoiceImeService extends InputMethodService {
             PermissionActivity.launch(this);
             return;
         }
-        // 4) 服务端配置
-        ServerConfig config = ServerConfigStore.load(this);
-        if (!config.isComplete()) {
-            updateStatus("服务端未配置：" + config.missingReason());
-            return;
+        // 4) 后端就绪检查
+        if (backend == Backend.LOCAL) {
+            ModelInstaller installer = OfflineRuntime.installer(this);
+            if (installer.getState() != ModelInstaller.State.INSTALLED) {
+                updateStatus(stateText(installer.getState(), installer.getDetail()));
+                return;
+            }
+        } else {
+            ServerConfig config = ServerConfigStore.load(this);
+            if (!config.isComplete()) {
+                updateStatus("服务端未配置：" + config.missingReason());
+                return;
+            }
         }
 
         sessionGeneration = guard.currentGeneration();
@@ -293,10 +386,10 @@ public class VoiceImeService extends InputMethodService {
         cancelSession();
     }
 
-    /** 松手后：分类 → 送识别。 */
+    /** 松手（或到达 30 秒上限）后：分类 → 按当前后端送识别。 */
     private void finishRecording() {
         int generation = sessionGeneration;
-        // 先取走音频并清空累积器，再分类
+        // 先分类再取走音频：classify 依赖累积器里的时长与最大帧 RMS
         String status = pendingAudio.classify();
         byte[] audio = pendingAudio.take();
         if (AudioQuality.STATUS_NO_INPUT.equals(status)) {
@@ -311,17 +404,23 @@ public class VoiceImeService extends InputMethodService {
             updateStatus("没有有效音频输入");
             return;
         }
-        sendForRecognition(audio, generation);
+        if (backend == Backend.LOCAL) {
+            sendToLocal(audio, generation);
+        } else {
+            sendToLan(audio, generation);
+        }
     }
 
-    /** 把音频送到服务端识别。 */
-    private void sendForRecognition(byte[] audio, int generation) {
+    // -- 局域网后端 --------------------------------------------------------
+
+    /** 把 f32le 音频分块送到局域网服务端。 */
+    private void sendToLan(byte[] audio, int generation) {
         ServerConfig config = ServerConfigStore.load(this);
         if (!config.isComplete()) {
             updateStatus("服务端未配置：" + config.missingReason());
             return;
         }
-        updateStatus("识别中…");
+        updateStatus("识别中…（局域网）");
         final SocketManager manager = ensureSocket(config);
         final String taskId = V2Protocol.newTaskId();
         pendingTasks.put(taskId, generation);
@@ -350,10 +449,121 @@ public class VoiceImeService extends InputMethodService {
         });
     }
 
+    private SocketManager ensureSocket(ServerConfig config) {
+        if (socket != null) {
+            return socket;
+        }
+        socket = new SocketManager(
+                new SocketManager.Config(config.host, config.port, config.token,
+                        config.certSha256, config.language, config.context),
+                new SocketManager.Listener() {
+                    @Override
+                    public void onAuthenticated(String certSha256) {
+                        main.post(() -> updateStatus("已连接服务器"));
+                    }
+
+                    @Override
+                    public void onStartAck(String taskId) {
+                        main.post(() -> updateStatus("识别中…（局域网）"));
+                    }
+
+                    @Override
+                    public void onPartial(V2Protocol.Partial partial) {
+                        // 进度帧只有进度，没有文本
+                    }
+
+                    @Override
+                    public void onFinal(V2Protocol.FinalResult result) {
+                        main.post(() -> onLanResult(result));
+                    }
+
+                    @Override
+                    public void onError(String code, String message) {
+                        main.post(() -> updateStatus("服务端错误：" + message));
+                    }
+
+                    @Override
+                    public void onClosed() {
+                        main.post(() -> updateStatus("与服务器连接已断开"));
+                    }
+                });
+        return socket;
+    }
+
+    private void closeSocket() {
+        SocketManager manager = socket;
+        socket = null;
+        if (manager != null) {
+            manager.close();
+        }
+    }
+
+    /** 局域网识别结果回来：代次不匹配说明会话已失效，直接丢弃。 */
+    private void onLanResult(V2Protocol.FinalResult result) {
+        Integer generation = pendingTasks.remove(result.id);
+        if (generation == null) {
+            Log.i(TAG, "丢弃未知任务的识别结果");
+            return;
+        }
+        if (generation != guard.currentGeneration()) {
+            Log.i(TAG, "丢弃失效会话的识别结果");
+            updateStatus("结果已失效，已丢弃");
+            return;
+        }
+        if (!result.isOk()) {
+            updateStatus("未识别出文本（" + (result.status.isEmpty() ? "空" : result.status) + "）");
+            return;
+        }
+        commitOnce(result.text, generation);
+    }
+
+    // -- 本地后端 ----------------------------------------------------------
+
+    /** 把 f32le 音频交给端侧引擎识别。 */
+    private void sendToLocal(byte[] audio, int generation) {
+        ModelInstaller installer = OfflineRuntime.installer(this);
+        if (installer.getState() != ModelInstaller.State.INSTALLED) {
+            updateStatus(stateText(installer.getState(), installer.getDetail()));
+            return;
+        }
+        float[] pcm = PcmConverter.fromFloat32LeBytes(audio);
+        if (pcm.length == 0) {
+            updateStatus("没有有效音频输入");
+            return;
+        }
+        updateStatus("识别中…（本地）");
+        OfflineRuntime.engine().submit(
+                installer.getActiveModelDir(),
+                pcm,
+                AudioCapture.TARGET_RATE,
+                new OfflineAsrEngine.Callback() {
+                    @Override
+                    public void onResult(String text) {
+                        main.post(() -> {
+                            if (text == null || text.isEmpty()) {
+                                updateStatus("未识别到语音");
+                                return;
+                            }
+                            if (generation != guard.currentGeneration()) {
+                                Log.i(TAG, "丢弃失效会话的本地识别结果");
+                                updateStatus("结果已失效，已丢弃");
+                                return;
+                            }
+                            commitOnce(text, generation);
+                        });
+                    }
+
+                    @Override
+                    public void onError(String message) {
+                        main.post(() -> updateStatus("本地识别失败：" + message));
+                    }
+                });
+    }
+
     // -- 会话失效 ----------------------------------------------------------
 
     /**
-     * 会话失效：立刻停录音、取消服务端任务、丢弃迟到的识别结果。
+     * 会话失效：立刻停录音、取消在途任务、丢弃迟到的识别结果。
      *
      * 代次由 {@link CommitGuard#invalidatePending()} 递增，
      * 结果回调必须用捕获的代次比对，失效后到达的结果一律不提交。
@@ -376,10 +586,12 @@ public class VoiceImeService extends InputMethodService {
         capture = null;
         clearPendingAudio();
         cancelRemoteTasks();
+        // 本地引擎的在途结果同样作废
+        OfflineRuntime.cancelEngine();
         sessionGeneration = -1;
     }
 
-    /** 取消服务端未完成任务。 */
+    /** 取消局域网未完成任务。 */
     private void cancelRemoteTasks() {
         final SocketManager manager = socket;
         if (manager == null || pendingTasks.isEmpty()) {
@@ -411,76 +623,6 @@ public class VoiceImeService extends InputMethodService {
 
     private void clearPendingAudio() {
         pendingAudio.clear();
-    }
-
-    // -- 连接 --------------------------------------------------------------
-
-    private SocketManager ensureSocket(ServerConfig config) {
-        if (socket != null) {
-            return socket;
-        }
-        socket = new SocketManager(
-                new SocketManager.Config(config.host, config.port, config.token,
-                        config.certSha256, config.language, config.context),
-                new SocketManager.Listener() {
-                    @Override
-                    public void onAuthenticated(String certSha256) {
-                        main.post(() -> updateStatus("已连接服务器"));
-                    }
-
-                    @Override
-                    public void onStartAck(String taskId) {
-                        main.post(() -> updateStatus("识别中…"));
-                    }
-
-                    @Override
-                    public void onPartial(V2Protocol.Partial partial) {
-                        // 进度帧只有进度，没有文本
-                    }
-
-                    @Override
-                    public void onFinal(V2Protocol.FinalResult result) {
-                        main.post(() -> onRecognitionResult(result));
-                    }
-
-                    @Override
-                    public void onError(String code, String message) {
-                        main.post(() -> updateStatus("服务端错误：" + message));
-                    }
-
-                    @Override
-                    public void onClosed() {
-                        main.post(() -> updateStatus("与服务器连接已断开"));
-                    }
-                });
-        return socket;
-    }
-
-    private void closeSocket() {
-        SocketManager manager = socket;
-        socket = null;
-        if (manager != null) {
-            manager.close();
-        }
-    }
-
-    /** 识别结果回来：代次不匹配说明会话已失效，直接丢弃。 */
-    private void onRecognitionResult(V2Protocol.FinalResult result) {
-        Integer generation = pendingTasks.remove(result.id);
-        if (generation == null) {
-            Log.i(TAG, "丢弃未知任务的识别结果");
-            return;
-        }
-        if (generation != guard.currentGeneration()) {
-            Log.i(TAG, "丢弃失效会话的识别结果");
-            updateStatus("结果已失效，已丢弃");
-            return;
-        }
-        if (!result.isOk()) {
-            updateStatus("未识别出文本（" + (result.status.isEmpty() ? "空" : result.status) + "）");
-            return;
-        }
-        commitOnce(result.text, generation);
     }
 
     // -- 提交 --------------------------------------------------------------
@@ -519,6 +661,12 @@ public class VoiceImeService extends InputMethodService {
         return ok;
     }
 
+    private void submitDemo() {
+        // 捕获点击时的代次；提交时若编辑器已切换/失焦则被 CommitGuard 拒绝
+        int generation = guard.currentGeneration();
+        commitOnce("测试语音输入", generation);
+    }
+
     // -- 状态 --------------------------------------------------------------
 
     /** 与系统对账权限状态；被撤销时立刻停录音、取消任务、丢弃结果。 */
@@ -544,6 +692,9 @@ public class VoiceImeService extends InputMethodService {
             updateStatus(permissionState.label());
         } else if (recording) {
             updateStatus("录音中…（松手结束）");
+        } else if (backend == Backend.LOCAL) {
+            ModelInstaller installer = OfflineRuntime.installer(this);
+            updateStatus(stateText(installer.getState(), installer.getDetail()));
         } else {
             updateStatus(getString(R.string.ime_hint));
         }

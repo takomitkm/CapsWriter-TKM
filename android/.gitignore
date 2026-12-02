@@ -3,3 +3,6 @@ build/
 local.properties
 *.iml
 .idea/
+
+# sherpa-onnx AAR 由 Gradle 任务按 SHA256 校验下载，不入库
+app/libs/*.aar

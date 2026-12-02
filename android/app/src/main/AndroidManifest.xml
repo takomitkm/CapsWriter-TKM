@@ -28,6 +28,12 @@
             android:excludeFromRecents="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
+        <activity
+            android:name=".ModelImportActivity"
+            android:exported="false"
+            android:label="导入离线模型"
+            android:theme="@android:style/Theme.DeviceDefault.Dialog" />
+
         <service
             android:name=".VoiceImeService"
             android:exported="true"
