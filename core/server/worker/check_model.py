@@ -14,6 +14,39 @@ from core.server.state import console
 from . import logger
 
 
+def _effective_firedasr_paths():
+    """按实际生效的 FireRedOnnxArgs 计算需要检查的文件（含 graph/use_vad 差异）。
+
+    与 chain/aed_ort.py 的 _paths 保持同一命名规则：
+    mixed -> encoder.f32.onnx + decoder.int8.onnx；
+    其他 graph -> encoder.<graph>.onnx + decoder.<graph>.onnx。
+    """
+    from config_server import FireRedOnnxArgs as A
+    model_dir = Path(A.model_dir)
+    suffix = {"int8": "int8.onnx", "f32": "f32.onnx", "f16": "f16.onnx"}
+    if A.graph == 'mixed':
+        enc_sfx, dec_sfx = suffix['f32'], suffix['int8']
+    else:
+        enc_sfx = dec_sfx = suffix.get(A.graph, f'{A.graph}.onnx')
+    required = [
+        Path(A.python_exe),
+        Path(A.punc_dir),
+        model_dir / f'encoder.{enc_sfx}',
+        model_dir / f'decoder.{dec_sfx}',
+        model_dir / 'tokens.txt',
+    ]
+    # use_vad=false 时不要求 VAD 文件
+    if A.use_vad and A.vad_dir:
+        required.append(Path(A.vad_dir))
+    return model_dir, required
+
+
+def _effective_crispasr_paths():
+    from config_server import CrispAsrQwen3Args as A
+    return Path(A.model_path).parent, [Path(A.exe_path), Path(A.model_path)]
+
+
+
 
 def check_model() -> None:
     """
@@ -57,22 +90,11 @@ def check_model() -> None:
             ModelPaths.qwen3_asr_gguf_llm_decode,
         ]
     elif model_type == 'firedasr_onnx':
-        model_dir = ModelPaths.firedasr_onnx_dir
-        required_files = [
-            ModelPaths.firedasr_onnx_python,
-            ModelPaths.firedasr_onnx_encoder,
-            ModelPaths.firedasr_onnx_encoder_data,
-            ModelPaths.firedasr_onnx_decoder,
-            ModelPaths.firedasr_onnx_tokens,
-            ModelPaths.firedasr_onnx_punc_model,
-            ModelPaths.firedasr_onnx_vad_model,
-        ]
+        # 按实际生效的 FireRedOnnxArgs（env/yaml 可覆盖）检查，而不是固定 ModelPaths
+        model_dir, required_files = _effective_firedasr_paths()
     elif model_type == 'crispasr_qwen3':
-        model_dir = ModelPaths.crispasr_dir
-        required_files = [
-            ModelPaths.crispasr_exe,
-            ModelPaths.crispasr_qwen3_model,
-        ]
+        # 按实际生效的 CrispAsrQwen3Args 检查
+        model_dir, required_files = _effective_crispasr_paths()
     elif model_type == 'mimo_api':
         # 云端引擎没有本地模型文件，只检查密钥
         from config_server import MimoApiArgs
@@ -87,8 +109,12 @@ def check_model() -> None:
            api_key: '你的密钥'
 
             ''', style='bright_red')
-        input('按回车退出')
-        sys.exit(1)
+            input('按回车退出')
+            sys.exit(1)
+        # 有密钥：无本地文件需要检查，直接通过
+        logger.info("模型文件检查通过 (mimo_api)")
+        console.print('[green4]模型文件检查通过 (mimo_api)', end='\n\n')
+        return
     else:
         error_msg = f"不支持的模型类型: {Config.model_type}"
         logger.error(error_msg)

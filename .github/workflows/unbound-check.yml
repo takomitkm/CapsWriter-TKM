@@ -25,6 +25,8 @@ jobs:
         run: python tests/file_transcriber_regressions.py
       - name: Session/IO regressions (B)
         run: python tests/b_session_io_regressions.py
+      - name: Engine lifecycle regressions (C)
+        run: python tests/c_engine_lifecycle_regressions.py
 
   pyright:
     runs-on: ubuntu-latest
