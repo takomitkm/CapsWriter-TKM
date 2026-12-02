@@ -1,0 +1,162 @@
+name: windows-package
+
+# 每次 push 到 master / PR 都验证 Windows 打包链路（PyInstaller + ZIP）没有坏，
+# 不再只靠手动触发的 release.yml。
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package-smoke:
+    name: Windows 打包冒烟（PyInstaller + ZIP）
+    runs-on: windows-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          python-version: 3.14
+          enable-cache: true
+
+      - name: 验证 7-Zip 可用
+        shell: pwsh
+        run: |
+          $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
+          if (-not (Test-Path -LiteralPath $sevenZip -PathType Leaf)) {
+              Write-Host "::error::7-Zip 不存在: $sevenZip"
+              exit 1
+          }
+          Write-Host "7-Zip 路径: $sevenZip"
+          $banner = & $sevenZip i 2>&1
+          $banner | Select-Object -First 5 | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::7z.exe 无法运行，退出码 $LASTEXITCODE"
+              exit 1
+          }
+          # 后续 ZIP 断言步骤复用同一路径
+          "SEVEN_ZIP=$sevenZip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: 安装依赖（含 pyinstaller）
+        run: uv sync --python 3.14 --group build
+
+      - name: PyInstaller 打包
+        run: uv run pyinstaller build.spec --noconfirm --clean --distpath dist --workpath build
+
+      - name: 冒烟断言：打包产物
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Fail-Dump([string]$Message) {
+              Write-Host "::error::$Message"
+              Write-Host '--- dist 目录树 ---'
+              if (Test-Path -LiteralPath 'dist') {
+                  Get-ChildItem -Path 'dist' -Recurse -Force |
+                      Select-Object @{ Name = 'Path'; Expression = { $_.FullName } }, @{ Name = 'Bytes'; Expression = { $_.Length } } |
+                      Format-Table -AutoSize | Out-String -Width 4096 | Write-Host
+              } else {
+                  Write-Host '(dist 目录不存在)'
+              }
+              exit 1
+          }
+
+          # build.spec: EXE(name='start_server'/'start_client') + COLLECT(name='CapsWriter-Offline')
+          $root = 'dist\CapsWriter-Offline'
+          if (-not (Test-Path -LiteralPath $root -PathType Container)) {
+              Fail-Dump "缺少打包输出目录: $root"
+          }
+
+          foreach ($exeName in @('start_server.exe', 'start_client.exe')) {
+              $exePath = Join-Path $root $exeName
+              if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+                  Fail-Dump "缺少可执行文件: $exePath"
+              }
+              $size = (Get-Item -LiteralPath $exePath).Length
+              if ($size -le 1MB) {
+                  Fail-Dump "可执行文件异常偏小（<= 1 MB，PyInstaller 产物不可能这么小）: $exePath ($size bytes)"
+              }
+              Write-Host ("OK exe: {0} ({1:N1} MB)" -f $exePath, ($size / 1MB))
+          }
+
+          # build.spec 的运行资源：internal（PyInstaller 运行时/第三方 DLL 与 datas）、
+          # core/LLM 等私有源码目录（被排除出 PYZ，需从 exe 旁以源码加载）、
+          # 以及由 mklink /j 建出的 assets/models/docs 目录。
+          foreach ($dirName in @('internal', 'core', 'LLM', 'assets', 'models', 'docs')) {
+              $dirPath = Join-Path $root $dirName
+              if (-not (Test-Path -LiteralPath $dirPath -PathType Container)) {
+                  Fail-Dump "缺少运行目录: $dirPath"
+              }
+              Write-Host "OK dir: $dirPath"
+          }
+
+          foreach ($fileName in @('assets\icon.ico', 'config_server.py', 'config_client.py', 'hot.txt', 'readme.md', 'LICENSE')) {
+              $filePath = Join-Path $root $fileName
+              if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
+                  Fail-Dump "缺少运行文件: $filePath"
+              }
+              Write-Host "OK file: $filePath"
+          }
+
+          $dllCount = @(Get-ChildItem -Path (Join-Path $root 'internal') -Recurse -File -Filter '*.dll' -Force).Count
+          if ($dllCount -lt 10) {
+              Fail-Dump "internal/ 下 DLL 数量异常: $dllCount（期望 >= 10）"
+          }
+          Write-Host "OK internal DLL count: $dllCount"
+
+      - name: 生成发布压缩包
+        run: uv run python zip_release.py
+
+      - name: 冒烟断言：ZIP 内容
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $zips = @(Get-ChildItem -Path 'release' -Filter '*.zip' -File -ErrorAction SilentlyContinue)
+          if ($zips.Count -eq 0) {
+              Write-Host '::error::release/ 下没有生成任何 ZIP'
+              exit 1
+          }
+
+          $sevenZip = $env:SEVEN_ZIP
+          if (-not $sevenZip -or -not (Test-Path -LiteralPath $sevenZip -PathType Leaf)) {
+              Write-Host "::error::SEVEN_ZIP 未设置或文件不存在: $sevenZip"
+              exit 1
+          }
+
+          foreach ($zip in $zips) {
+              $sizeMb = $zip.Length / 1MB
+              Write-Host ("检查 ZIP: {0} ({1:N1} MB)" -f $zip.FullName, $sizeMb)
+              if ($zip.Length -le 10MB) {
+                  Write-Host "::error::ZIP 过小（<= 10 MB，疑似空壳）: $($zip.FullName) ($($zip.Length) bytes)"
+                  exit 1
+              }
+
+              $listing = @(& $sevenZip l -ba $zip.FullName 2>&1 | Where-Object { $_.ToString().Trim() -ne '' })
+              if ($LASTEXITCODE -ne 0) {
+                  Write-Host "::error::7z l 无法列出 ZIP: $($zip.FullName) (exit $LASTEXITCODE)"
+                  exit 1
+              }
+              $entryCount = $listing.Count
+              if ($entryCount -le 50) {
+                  Write-Host "::error::ZIP 条目数过少（<= 50，疑似空壳）: $($zip.FullName) ($entryCount entries)"
+                  exit 1
+              }
+              Write-Host ("OK zip: {0} - {1} entries, {2:N1} MB" -f $zip.Name, $entryCount, $sizeMb)
+          }
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: capswriter-windows-package-smoke
+          path: release/*.zip
+          if-no-files-found: error
+          retention-days: 7
