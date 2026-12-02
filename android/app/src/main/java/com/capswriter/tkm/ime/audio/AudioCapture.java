@@ -88,43 +88,50 @@ public class AudioCapture {
         thread.start();
     }
 
-    /** 停止采集（用户松手）。 */
-    public synchronized void stop() {
+    /**
+     * 停止采集（用户松手）。
+     *
+     * 顺序很重要：先置 running=false 让 readLoop 自然跳出，再 join，
+     * 最后才 release。反过来的话 release 会在 readLoop 阻塞于 read()
+     * 时把 AudioRecord 拆掉，read 永远返回不了，一帧音频都收不到
+     * （ZTE A2020U Pro 上实测如此）。
+     */
+    public void stop() {
         if (!running) {
             return;
         }
         running = false;
+        joinReader();
         release();
-        if (thread != null) {
-            try {
-                thread.join(500);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            thread = null;
-        }
         if (finished.compareAndSet(false, true)) {
             listener.onStopped();
         }
     }
 
-    /** 取消采集（会话失效：结果作废，音频丢弃）。 */
-    public synchronized void cancel() {
+    /** 等 readLoop 退出；read() 可能阻塞在缓冲周期上，给足时间。 */
+    private void joinReader() {
+        Thread t = thread;
+        thread = null;
+        if (t == null) {
+            return;
+        }
+        try {
+            t.join(1500);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** 取消采集（会话失效：结果作废，音频丢弃）。顺序同 stop()。 */
+    public void cancel() {
         if (!running) {
             cancelled = true;
             return;
         }
         cancelled = true;
         running = false;
+        joinReader();
         release();
-        if (thread != null) {
-            try {
-                thread.join(500);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            thread = null;
-        }
         if (finished.compareAndSet(false, true)) {
             listener.onCancelled();
         }
@@ -160,7 +167,7 @@ public class AudioCapture {
             }
             AudioRecord rec = null;
             try {
-                rec = buildRecord(rate, minBuffer * 2);
+                rec = buildRecord(rate, minBuffer * 4);
             } catch (IllegalArgumentException | UnsupportedOperationException
                     | SecurityException e) {
                 Log.w(TAG, "打开麦克风失败 rate=" + rate + ": " + e);
@@ -184,7 +191,7 @@ public class AudioCapture {
     }
 
     private AudioRecord buildRecord(int rate, int bufferSize) {
-        // VOICE_RECOGNITION 关闭了部分语音增强，更适合识别；不支持时退到 MIC。
+        // VOICE_RECOGNITION 优先（带语音增强，适合识别），初始化失败再退 MIC。
         try {
             AudioRecord rec = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,
                     rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufferSize);
@@ -236,6 +243,13 @@ public class AudioCapture {
             return;
         }
         listener.onStarted(actualRate);
+        // 部分机型 startRecording() 后需要短暂稳定期才出数据，
+        // 立刻 read 会连续返回 0（ZTE A2020U Pro 实测）。
+        try {
+            Thread.sleep(120);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
         short[] buf = new short[4096];
         boolean first = true;
         // 预算到期后要在本线程收尾（释放麦克风 + 通知上层），不能只 break：
@@ -244,7 +258,9 @@ public class AudioCapture {
         while (running) {
             int read;
             try {
-                read = rec.read(buf, 0, buf.length);
+                // 非阻塞读取：ZTE A2020U Pro 上阻塞 read() 会一直卡到缓冲满，
+                // 2 秒的短录音窗口内一帧都拿不到。轮询 + 让出 CPU 更可靠。
+                read = rec.read(buf, 0, buf.length, AudioRecord.READ_NON_BLOCKING);
             } catch (IllegalStateException e) {
                 if (running) {
                     fail("mic_read", "读取麦克风失败: " + e.getMessage());
@@ -256,6 +272,12 @@ public class AudioCapture {
                     if (running) {
                         fail("mic_read", "读取麦克风出错: " + read);
                     }
+                    break;
+                }
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                     break;
                 }
                 continue;

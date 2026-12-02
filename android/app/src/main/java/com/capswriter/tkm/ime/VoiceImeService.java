@@ -131,6 +131,19 @@ public class VoiceImeService extends InputMethodService {
         super.onDestroy();
     }
 
+    /**
+     * 语音输入法始终需要自己的面板，与硬件键盘无关。
+     *
+     * 默认实现会读 {@code show_ime_with_hard_keyboard} 设置：设备接蓝牙键盘、
+     * 或有残留的硬件键盘配置时，系统会判定"不需要软键盘"，于是面板不显示
+     * （表现为 mIsInputViewShown=false、mDecorViewVisible=false，且没有任何异常）。
+     * 语音输入没有物理键可替代，这里直接返回 true。
+     */
+    @Override
+    public boolean onEvaluateInputViewShown() {
+        return true;
+    }
+
     @Override
     public View onCreateInputView() {
         LinearLayout root = new LinearLayout(this);
@@ -139,12 +152,14 @@ public class VoiceImeService extends InputMethodService {
         root.setPadding(pad, pad, pad, pad);
 
         statusView = new TextView(this);
+        statusView.setId(R.id.ime_status);
         statusView.setTextSize(16);
         root.addView(statusView, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         // 识别方式切换：局域网 / 本地
         modeButton = new Button(this);
+        modeButton.setId(R.id.ime_mode);
         root.addView(modeButton, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(56)));
         modeButton.setOnClickListener(v -> toggleBackend());
@@ -152,6 +167,7 @@ public class VoiceImeService extends InputMethodService {
         // 按住说话：只有 ACTION_DOWN 才可能启动录音，ACTION_UP 结束，
         // ACTION_CANCEL（手指滑走/窗口消失）取消并丢弃本次结果。
         talkButton = new Button(this);
+        talkButton.setId(R.id.ime_talk);
         talkButton.setText(R.string.ime_talk);
         root.addView(talkButton, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(120)));
@@ -176,6 +192,7 @@ public class VoiceImeService extends InputMethodService {
 
         // 导入离线模型：只在本地模式有意义，但始终可见（切模式不必重建视图）。
         importButton = new Button(this);
+        importButton.setId(R.id.ime_import);
         importButton.setText("导入模型");
         root.addView(importButton, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(56)));
@@ -183,6 +200,7 @@ public class VoiceImeService extends InputMethodService {
 
         // 演示提交：保留 D1 的「一次提交」契约回归路径（不需要任何后端）。
         demoButton = new Button(this);
+        demoButton.setId(R.id.ime_demo);
         demoButton.setText(R.string.ime_demo);
         root.addView(demoButton, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));

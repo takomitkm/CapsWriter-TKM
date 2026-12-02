@@ -48,7 +48,9 @@ public class HostActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         edit = new EditText(this);
-        edit.setId(0x7f00abcd);
+        // 用真实资源 ID：D1 时期硬编码的 0x7f00abcd 不在资源表里，
+        // 每次布局刷新都会打 "Invalid ID 0x7f00abcd"。
+        edit.setId(R.id.host_input);
         edit.setHint("在此输入");
         edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         if (getIntent() != null && getIntent().getBooleanExtra(EXTRA_PASSWORD, false)) {
