@@ -376,9 +376,18 @@ def client_contract_cases():
                 return types.SimpleNamespace(substitute=lambda text: text)
 
         popped = []
+        consumed = set()
+        def consume_final(tid, gen):
+            key = (tid, gen)
+            if key in consumed:
+                return False
+            consumed.add(key)
+            return True
         app_state = types.SimpleNamespace(
             pop_audio_file=lambda tid: popped.append(tid) or None,
             set_output_text=lambda t: None,
+            pending_tasks={'t1': (0, 'win-A')},
+            consume_final=consume_final,
             last_recognition_text=None, websocket=None, recording=False)
         app = types.SimpleNamespace(state=app_state, ws=None, hotword=HotwordSpy(),
                                     output=OutputSpy(), diary=DiarySpy(), llm=None)
@@ -395,18 +404,25 @@ def client_contract_cases():
         assert app.output.calls == [] and udp_sent == [] and app.diary.writes == [] and enters == []
         assert toasts == [] and popped == ['t1']
 
-        # 2) failed 终帧：零交付 + 错误 toast
+        # 2) failed 终帧：零交付 + 错误 toast（新任务代次：消费一次）
+        consumed.clear()
         await proc._handle_message(frame(status='failed', code='engine_error', error='识别失败'))
         assert app.output.calls == [] and udp_sent == [] and app.diary.writes == [] and enters == []
         assert len(toasts) == 1 and popped == ['t1', 't1']
 
         # 3) no_speech 终帧：分类显示，不当引擎异常
+        consumed.clear()
         await proc._handle_message(frame(status='no_speech', code='no_speech', error='未检测到语音'))
         assert app.output.calls == [] and toasts == ['识别失败']  # 未弹引擎错误 toast
 
         # 4) 成功终帧：正常交付一次（output + UDP）
+        consumed.clear()
         await proc._handle_message(frame(text='乙', status='ok'))
         assert app.output.calls == ['乙'] and udp_sent == ['乙'] and app.diary.writes == []
+
+        # 5) 重复同 id 成功终帧：tombstone 拒绝，不重复交付
+        await proc._handle_message(frame(text='乙', status='ok'))
+        assert app.output.calls == ['乙'] and udp_sent == ['乙'], '重复终态不得二次交付'
 
     _asyncio.run(run())
     print('P01_CLIENT_NO_DELIVERY_OK: non-success finals deliver nothing; success delivers once')
@@ -511,10 +527,21 @@ workflow = yaml.safe_load((ROOT / '.github/workflows/unbound-check.yml').read_te
 code = workflow['jobs']['pyright']['steps'][-1]['run']
 compile(code, '<workflow>', 'exec')
 
-def ci_case(name, paths=b'file with space.py\0', diagnostics=None, rc=0, git_failure=False, malformed=False, expected=0):
+def ci_case(name, paths=b'file with space.py\0', diagnostics=None, rc=0, git_failure=False,
+            malformed=False, expected=0, base_exists=True, merge_base='b' * 40):
     calls = []
     def git(args):
         calls.append(args)
+        # 注意：mock 拦的是完整命令 ["git", *args]，子命令在 args[1]
+        sub = args[1] if len(args) > 1 else ''
+        if sub == 'cat-file':
+            if not base_exists:
+                raise subprocess.CalledProcessError(128, args)
+            return b''
+        if sub == 'merge-base':
+            return merge_base.encode()
+        if sub == 'fetch':
+            return b''
         assert '--diff-filter=ACMRT' in args and '-z' in args
         if git_failure:
             raise subprocess.CalledProcessError(128, args)
@@ -525,7 +552,7 @@ def ci_case(name, paths=b'file with space.py\0', diagnostics=None, rc=0, git_fai
         text = 'invalid' if malformed else json.dumps({'generalDiagnostics': diagnostics or []})
         return types.SimpleNamespace(returncode=rc, stdout=text, stderr='')
     status = 0
-    with patch.dict(os.environ, {'BASE_SHA': 'a' * 40, 'EVENT_NAME': 'push'}, clear=False), patch('subprocess.check_output', side_effect=git), patch('subprocess.run', side_effect=pyright):
+    with patch.dict(os.environ, {'BASE_SHA': 'a' * 40, 'EVENT_NAME': 'push', 'DEFAULT_BRANCH': 'master'}, clear=False), patch('subprocess.check_output', side_effect=git), patch('subprocess.run', side_effect=pyright):
         try:
             exec(compile(code, '<workflow>', 'exec'), {})
         except SystemExit as exc:
@@ -534,7 +561,9 @@ def ci_case(name, paths=b'file with space.py\0', diagnostics=None, rc=0, git_fai
             status = 1
     assert status == expected, (name, status, expected)
     if not paths or git_failure:
-        assert len(calls) == 1
+        # 失败路径只应发生一次 diff 调用（不含 cat-file/merge-base 前置）
+        diff_calls = [c for c in calls if '--diff-filter=ACMRT' in c]
+        assert len(diff_calls) == 1, (name, diff_calls)
     print('CI_CASE_OK:', name)
 
 def diag(rule):
@@ -542,6 +571,8 @@ def diag(rule):
 
 ci_case('normal with spaced filename')
 ci_case('git failure must fail', git_failure=True, expected=1)
+ci_case('missing base falls back to merge-base', base_exists=False)
+ci_case('missing base and merge-base diff fails', base_exists=False, git_failure=True, expected=1)
 ci_case('deleted-only excluded by diff filter', paths=b'')
 ci_case('possibly unbound', diagnostics=[diag('reportPossiblyUnboundVariable')], rc=1, expected=1)
 ci_case('definitely unbound', diagnostics=[diag('reportUnboundVariable')], rc=1, expected=1)

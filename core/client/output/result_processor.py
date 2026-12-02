@@ -194,6 +194,17 @@ class ResultProcessor:
         if message is None:
             return
 
+        # P0-4 终态所有权：未知/迟到/重复 id 一律不触发副作用。
+        # 代次由消息可选字段 generation 携带，缺省取 pending 中注册的代次（兼容旧帧）。
+        if getattr(message, 'is_final', False):
+            generation = getattr(message, 'generation', None)
+            if generation is None:
+                pending = self.state.pending_tasks.get(message.task_id)
+                generation = pending[0] if pending else None
+            if generation is None or not self.state.consume_final(message.task_id, generation):
+                logger.debug(f"忽略无所有权/重复终态: {message.task_id}, gen={generation}")
+                return
+
         # 终态成功判定：仅 status=ok 且非空文本可交付。
         # 空结果、引擎错误、no_input/no_speech/no_text/cancelled 都不得打字、
         # 回车、调用 LLM、发 UDP 或生成日记。

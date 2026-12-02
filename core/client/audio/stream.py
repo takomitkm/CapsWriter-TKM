@@ -136,15 +136,12 @@ class AudioStreamManager:
                 self._rec_had_sound = True
             else:
                 self._rec_zero_blocks += 1
-        elif self._was_recording:
-            # 一次录音刚结束：整段全是数字静音 → 采集已失效，标记重建
-            if (self._rec_blocks >= SILENT_BLOCK_MIN
-                    and not self._rec_had_sound
-                    and self._rec_zero_blocks >= self._rec_blocks):
-                logger.warning(
-                    f"整段录音全为数字静音（{self._rec_blocks} 块），判定音频流已失效，准备重建"
-                )
-                self._dead_audio = True
+        # 设备失效只看端口音频给出的状态信号（overflow/underflow/输入中断等），
+        # 数字静音只说明"未检测到声音"，不代表设备坏（真实安静/静音开关也会全 0）
+        status_bits = int(status) if status else 0
+        if status_bits:
+            logger.warning(f"音频回调报告状态异常: status={status_bits}，标记采集中断")
+            self._dead_audio = True
 
         self._was_recording = rec
 

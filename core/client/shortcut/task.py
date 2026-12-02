@@ -58,6 +58,9 @@ class ShortcutTask:
         # 录音状态动画
         self._status = Status('开始录音', spinner='point')
 
+        # 客户端会话代次：每次 launch 递增，用于终态幂等/迟到结果丢弃
+        self._generation = 0
+
     @property
     def state(self) -> ClientState:
         """快捷访问状态单例"""
@@ -77,6 +80,11 @@ class ShortcutTask:
         # 记录开始时间
         self.recording_start_time = time.time()
         self.is_recording = True
+        self._generation += 1
+
+        # 注册终态所有权：task_id 由 recorder 在启动时生成，这里先登记代次，
+        # recorder.launch 后通过 state.register_pending 绑定实际 task_id
+        self.state.current_generation = self._generation
 
         # 将开始标志放入队列
         asyncio.run_coroutine_threadsafe(
@@ -92,6 +100,7 @@ class ShortcutTask:
 
         # 启动识别任务
         recorder = self._get_recorder()
+        self.recorder = recorder
         self.task = asyncio.run_coroutine_threadsafe(
             recorder.record_and_send(),
             self.app.loop,
@@ -105,6 +114,10 @@ class ShortcutTask:
         self.state.stop_recording()
         self._status.stop()
 
+        if self.task is None:
+            return
+        if getattr(self.recorder, 'task_id', None):
+            self.state.drop_pending(self.recorder.task_id)
         self.task.cancel()
         self.task = None
 
