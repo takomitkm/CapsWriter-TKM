@@ -88,7 +88,8 @@ def recorder_case():
                                   current_generation=1)
     obj = types.SimpleNamespace(app=types.SimpleNamespace(state=state, ws=WS()),
                                 task_id=None, _file_manager=None, _start_time=0.0,
-                                _duration=0.0, _cache=[], _ws_manager=WS(), state=state)
+                                _duration=0.0, _cache=[], _ws_manager=WS(), state=state,
+                                generation=None, _send_failed=False, _failure_reason='')
     async def send_message(message):
         await obj.app.ws.send(message)
     obj._send_message = send_message

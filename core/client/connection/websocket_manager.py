@@ -16,6 +16,7 @@ from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 
 from config_client import ClientConfig as Config
 from core.protocol import AudioMessage, RecognitionMessage
+from ..deadline import CONNECT_DEADLINE, FRAME_SEND_DEADLINE, DeadlineExceeded, run_within
 from ..state import console
 from .. import logger
 import asyncio
@@ -97,7 +98,14 @@ class WebSocketManager:
             if tuple(int(v) for v in websockets.__version__.split(".")) >= (14,):
                 kwargs["proxy"] = None  
             
-            self.state.websocket = await websockets.connect(**kwargs)
+            self.state.websocket = await run_within(
+                websockets.connect(**kwargs), CONNECT_DEADLINE)
+
+            # 新连接 = 新连接代次：旧连接上的未完成尝试一律作废，
+            # 新连接不接续旧段，旧连接的迟到结果不能影响新任务。
+            begin_connection = getattr(self.state, 'begin_connection', None)
+            if begin_connection is not None:
+                begin_connection()
 
             console.print(f'[bold green]已连接服务端: {url}[/bold green]\n')
             logger.info(f"WebSocket 建立成功: {url}")
@@ -118,25 +126,34 @@ class WebSocketManager:
     async def send(self, message: AudioMessage) -> bool:
         """
         发送消息到服务端
-        
+
+        单帧上传有独立的预算（FRAME_SEND_DEADLINE，单调钟）：超时的帧视为
+        发送失败，整次尝试随之失效（调用方负责终结本地任务）。
+
         Args:
             message: 要发送的 AudioMessage 对象
-            
+
         Returns:
             发送是否成功
         """
         if not self.is_connected:
             logger.warning("无法发送消息：WebSocket 未连接")
             return False
-        
+
         try:
-            await self.state.websocket.send(message.to_json())
+            await run_within(
+                self.state.websocket.send(message.to_json()), FRAME_SEND_DEADLINE)
             return True
-            
+
+        except (asyncio.TimeoutError, DeadlineExceeded):
+            logger.warning(f"发送单帧超时（{FRAME_SEND_DEADLINE}s），连接作废")
+            self.state.websocket = None
+            return False
+
         except (websockets.exceptions.ConnectionClosedError, websockets.exceptions.ConnectionClosedOK):
             self.state.websocket = None
             raise CommunicationError("发送失败：连接已断开")
-            
+
         except Exception as e:
             raise CommunicationError(f"发送消息时发生未知错误: {e}")
     
