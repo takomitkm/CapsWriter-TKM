@@ -37,20 +37,31 @@ class MediaTool:
 
     @staticmethod
     async def get_audio_duration(file: Path) -> float:
-        """获取音视频文件时长"""
+        """获取音视频文件时长（ffprobe 3 秒上限，不可用只显示未知时长，不挂死）"""
         cmd = [
             "ffprobe", "-v", "error", "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1", str(file)
         ]
+        process = None
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
-            stdout, stderr = await process.communicate()
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=3.0)
             if process.returncode == 0:
                 return float(stdout.decode().strip())
+        except asyncio.TimeoutError:
+            logger.warning("ffprobe 获取时长超时（3 秒上限），时长按未知处理")
+            if process is not None and process.returncode is None:
+                try:
+                    process.terminate()
+                    await asyncio.wait_for(process.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    process.kill()
+                except (ProcessLookupError, OSError):
+                    pass
         except Exception as e:
             logger.warning(f"无法通过 ffprobe 获取时长: {e}")
         return 0.0

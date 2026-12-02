@@ -16,7 +16,7 @@ import json
 class AudioMessage:
     """
     客户端 -> 服务端：音频数据消息
-    
+
     Attributes:
         task_id: 任务唯一标识
         source: 音频来源 ('mic' 麦克风 或 'file' 文件)
@@ -39,7 +39,7 @@ class AudioMessage:
     def to_json(self) -> str:
         """序列化为 JSON 字符串"""
         return json.dumps(asdict(self), ensure_ascii=False)
-    
+
     @classmethod
     def from_dict(cls, data: dict) -> AudioMessage:
         """从字典创建实例"""
@@ -60,7 +60,7 @@ class AudioMessage:
 class RecognitionMessage:
     """
     服务端 -> 客户端：识别结果消息
-    
+
     Attributes:
         task_id: 任务唯一标识
         is_final: 是否为最终结果（所有片段识别完成）
@@ -68,12 +68,18 @@ class RecognitionMessage:
         time_start: 录音/音频开始时间戳
         time_submit: 最后一个片段的提交时间戳
         time_complete: 识别完成时间戳
-        
+
         text: 主要输出 - 简单文本拼接结果（不依赖时间戳）
         text_accu: 精确输出 - 基于时间戳去重的拼接结果（用于字幕生成）
         tokens: 字级 token 列表（与 timestamps 对应）
         timestamps: 字级时间戳列表（秒）
         error: 识别失败的原因（正常结果为空）
+
+        status: 终态分类。ok=非空完整文本；no_input=无样本/太短；
+        no_speech=可靠 VAD 判无语音或明确数字静音；no_text=有样本但未产出文本；
+        failed=引擎/协议错误；cancelled=用户取消。
+        code: 稳定错误码（engine_error/backend_protocol/decode_error/cancelled 等），
+        正常结果为空字符串。旧客户端只读 error，新字段不影响其行为。
     """
     task_id: str
     is_final: bool
@@ -81,10 +87,10 @@ class RecognitionMessage:
     time_start: float
     time_submit: float
     time_complete: float
-    
+
     # 主要输出（简单文本拼接）
     text: str
-    
+
     # 精确输出（时间戳拼接）
     text_accu: str = ''
     tokens: List[str] = field(default_factory=list)
@@ -92,18 +98,27 @@ class RecognitionMessage:
 
     # 服务端识别失败的原因，正常结果为空
     error: str = ''
-    
+
+    # 终态分类（见类文档）
+    status: str = 'ok'
+    # 稳定错误码（见类文档）
+    code: str = ''
+
     def to_json(self) -> str:
         """序列化为 JSON 字符串"""
         return json.dumps(asdict(self), ensure_ascii=False)
-    
+
     def to_dict(self) -> dict:
         """转换为字典"""
         return asdict(self)
-    
+
     @classmethod
     def from_dict(cls, data: dict) -> RecognitionMessage:
-        """从字典创建实例"""
+        """从字典创建实例（兼容不带 status/code 的旧服务端回帧）"""
+        status = data.get('status', '')
+        if not status:
+            # 旧帧兼容：有 error 即失败，否则视为 ok
+            status = 'failed' if data.get('error') else 'ok'
         return cls(
             task_id=data['task_id'],
             is_final=data['is_final'],
@@ -116,4 +131,6 @@ class RecognitionMessage:
             tokens=data.get('tokens', []),
             timestamps=data.get('timestamps', []),
             error=data.get('error', ''),
+            status=status,
+            code=data.get('code', ''),
         )

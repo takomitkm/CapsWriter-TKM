@@ -80,6 +80,9 @@ class TaskHandler:
 
         self.buffer = TaskBuffer(state)
         self.gpu_boost = GpuBoostManager(state)
+        # 首次失败即终结的 task_id：迟到片一律丢弃，不重建会话、不改写结果。
+        # 值为该任务所属 socket_id，连接清理时连带解除，不永久占用
+        self._failed_tasks: dict[str, str] = {}
 
     def set_engine(self, recognizer, punc_model=None, aligner=None):
         """注入识别引擎实例并初始化管线"""
@@ -110,6 +113,11 @@ class TaskHandler:
             if task is None:
                 return False
 
+            # 已失败终结的任务：丢弃迟到片，不重建会话
+            if self.is_failed_task(task.task_id):
+                logger.debug(f"丢弃已失败任务的迟到片: {task.task_id[:8]}")
+                continue
+
             # 跳过已断开连接客户端的任务
             if task.socket_id not in self.sockets_id:
                 logger.debug(f"跳过断连客户端任务: {task.task_id[:8]}")
@@ -118,10 +126,25 @@ class TaskHandler:
             # 任务进入缓冲区
             self.buffer.enqueue(task)
 
+    def is_failed_task(self, task_id: str) -> bool:
+        """该 task_id 是否已被终结（首个不可恢复失败后，迟到片一律丢弃）。"""
+        sid = self._failed_tasks.get(task_id)
+        if sid is None:
+            return False
+        # 连接已断连则锁定不再滞留
+        if sid not in self.sockets_id:
+            self._failed_tasks.pop(task_id, None)
+            return False
+        return True
+
     def cleanup(self):
         """清理断连 socket 的缓冲任务和 session。"""
         self.state.cleanup_sessions(self.sockets_id)
         self.buffer.cleanup_tasks()
+        # 失败锁定只随所属连接解除：连接已断则不再需要滞留
+        stale = [tid for tid, sid in self._failed_tasks.items() if sid not in self.sockets_id]
+        for tid in stale:
+            self._failed_tasks.pop(tid, None)
 
     def cleanup_engines(self):
         """闲置资源清理：对齐器卸载 + GPU 加速取消。"""
@@ -134,19 +157,33 @@ class TaskHandler:
         self.gpu_boost.handle_command(task)
 
     def handle_audio_task(self, task):
-        """处理音频识别任务。"""
+        """处理音频识别任务。
+
+        首个不可恢复失败即失败：发终帧、移除会话，迟到的片不再能改写结果。
+        """
+        # 已终结任务的迟到片：直接丢弃，不重建会话、不产生第二帧
+        if self.is_failed_task(task.task_id):
+            logger.debug(f"丢弃已失败任务的迟到片: {task.task_id[:8]}")
+            return
+
         try:
             result = self.pipeline.process(task)
-            # result 是会话共用的，上一段失败留下的 error 不能带到这一帧
-            result.error = ''
+            # 中间帧清掉上一段的残留错误；终帧保留 pipeline 填写的终态分类
+            if not task.is_final:
+                result.error = ''
         except Exception as e:
             # 客户端在等这一单的回执，只记日志不发帧就等于让它永久干等
             logger.error(f"识别任务失败: {task.task_id[:8]}: {e}", exc_info=True)
             result = self.state.get_session(task.task_id, task.socket_id, task.type).result
             result.time_start, result.time_submit = task.time_start, task.time_submit
             result.time_complete = time.time()
-            result.is_final = task.is_final
+            # 首个不可恢复失败即终结本次尝试：不把可变累积结果塞入成功式错误帧，
+            # 后续迟到片会因会话已移除而各自独立终结
+            result.is_final = True
+            result.status = 'failed'
+            result.code = getattr(e, 'code', 'engine_error')
             result.error = f"{type(e).__name__}: {e}"
+            self._failed_tasks[task.task_id] = task.socket_id
         # Queue 在后台序列化，会话结果必须先快照，避免被后续分片改写。
         self.queue_out.put(deepcopy(result))
         if result.is_final:

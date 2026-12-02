@@ -1,6 +1,8 @@
 # coding: utf-8
 import re
 import json
+import shutil
+import uuid
 from pathlib import Path
 from typing import Dict, Any
 
@@ -69,8 +71,9 @@ class ResultHandler:
     @classmethod
     def save_results(cls, file: Path, message: RecognitionMessage) -> str:
         """
-        保存转录结果到文件
-        
+        保存转录结果：在目标父目录建本次唯一结果子目录，
+        所有工件写入校验后原子发布；不覆盖已有同名文件，失败不发布、清理本次临时文件。
+
         Returns:
             split_text: 切分后的文本（用于显示）
         """
@@ -79,46 +82,63 @@ class ResultHandler:
         text_split = cls.smart_split(text_accu)
         timestamps = message.timestamps
         tokens = message.tokens
-        
-        # 文件名
-        json_filename = file.with_suffix('.json')
-        txt_filename = file.with_suffix('.txt')
-        merge_filename = file.with_suffix('.merge.txt')
-        
-        # 1. 保存 merge.txt
-        if Config.file_save_merge:
-            with open(merge_filename, 'w', encoding='utf-8') as f:
-                f.write(text_accu)
-            logger.debug(f"保存合并文本: {merge_filename}")
 
-        # 2. 保存 txt
-        if Config.file_save_txt:
-            with open(txt_filename, 'w', encoding='utf-8') as f:
-                f.write(text_split)
-            logger.debug(f"保存切分文本: {txt_filename}")
+        # 唯一结果子目录：每次转录一个独立目录，杜绝同名覆盖与删除既有文件
+        result_dir = file.with_suffix(f'.result.{uuid.uuid4().hex[:8]}')
+        staging = result_dir.parent / (result_dir.name + '.tmp')
 
-        # 3. 保存 json
-        if Config.file_save_json:
-            with open(json_filename, 'w', encoding='utf-8') as f:
-                json.dump({'timestamps': timestamps, 'tokens': tokens}, f, ensure_ascii=False)
-            logger.debug(f"保存 JSON 结果: {json_filename}")
-        
-        # 4. 生成 srt
-        if Config.file_save_srt:
-            # 构建 words 信息（无需依赖 json 文件；词只有 start，结束时刻在组句时生成）
-            words = [{'word': token.replace('@', ''), 'start': timestamp}
-                     for (timestamp, token) in zip(timestamps, tokens)]
-            text_lines = text_split.splitlines()
-            srt_filename = file.with_suffix('.srt')
+        # 各工件在 staging 中的最终目标名
+        merge_name = 'merge.txt'
+        txt_name = 'transcript.txt'
+        json_name = 'result.json'
+        srt_name = 'subtitle.srt'
 
-            srt_from_txt.generate_srt_file(words, text_lines, srt_filename)
-        
-        # 5. 清理中间生成的 txt
-        if not Config.file_save_txt and txt_filename.exists():
+        try:
+            staging.mkdir(parents=True, exist_ok=False)
+
+            # 1. 保存 merge.txt
+            if Config.file_save_merge:
+                (staging / merge_name).write_text(text_accu, encoding='utf-8')
+                logger.debug(f"保存合并文本: {staging / merge_name}")
+
+            # 2. 保存 txt
+            if Config.file_save_txt:
+                (staging / txt_name).write_text(text_split, encoding='utf-8')
+                logger.debug(f"保存切分文本: {staging / txt_name}")
+
+            # 3. 保存 json
+            if Config.file_save_json:
+                with open(staging / json_name, 'w', encoding='utf-8') as f:
+                    json.dump({'timestamps': timestamps, 'tokens': tokens}, f, ensure_ascii=False)
+                logger.debug(f"保存 JSON 结果: {staging / json_name}")
+
+            # 4. 生成 srt
+            if Config.file_save_srt:
+                # 构建 words 信息（无需依赖 json 文件；词只有 start，结束时刻在组句时生成）
+                words = [{'word': token.replace('@', ''), 'start': timestamp}
+                         for (timestamp, token) in zip(timestamps, tokens)]
+                text_lines = text_split.splitlines()
+                srt_from_txt.generate_srt_file(words, text_lines, staging / srt_name)
+
+            # 5. 全部工件就位后原子发布：临时目录重命名为结果目录
             try:
-                txt_filename.unlink()
-                logger.debug(f"清理中间 TXT 文件: {txt_filename}")
-            except Exception as e:
-                logger.warning(f"清理中间 TXT 文件失败: {e}")
-                
+                staging.rename(result_dir)
+            except OSError:
+                # 同名结果目录已存在（极端情况）：换一个目录名，绝不覆盖
+                alt = file.with_suffix(f'.result.{uuid.uuid4().hex[:8]}')
+                staging.rename(alt)
+                logger.warning(f"结果目录重名，已改为 {alt.name}")
+                result_dir = alt
+            logger.debug(f"转录结果已发布: {result_dir}")
+        except Exception as e:
+            # 失败不发布：清理本次临时文件，保留原媒体与上次结果
+            logger.error(f"保存转录结果失败: {e}", exc_info=True)
+            try:
+                if staging.exists():
+                    shutil.rmtree(staging)
+            except Exception as rm_err:
+                logger.warning(f"清理临时结果目录失败: {rm_err}")
+            if message.text:
+                logger.warning("内存中有完整文本，可手动导出")
+
         return text_display

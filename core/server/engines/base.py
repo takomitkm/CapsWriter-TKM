@@ -24,6 +24,18 @@ class RecognitionResult:
     language: Optional[str] = None
     duration: float = 0.0
     performance: dict = field(default_factory=dict)
+    # 引擎级终态分类：ok / no_input / no_speech / no_text / failed / cancelled
+    status: str = "ok"
+    # 稳定错误码（引擎设置非 ok 时给出）
+    code: str = ""
+
+
+class EngineTaskError(RuntimeError):
+    """引擎级识别失败，携带稳定错误码，由 TaskHandler 转为 failed 终帧。"""
+
+    def __init__(self, message: str, code: str = 'engine_error'):
+        super().__init__(message)
+        self.code = code
 
 
 class RecognitionStream(ABC):

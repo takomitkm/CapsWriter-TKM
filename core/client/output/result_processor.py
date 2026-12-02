@@ -194,13 +194,39 @@ class ResultProcessor:
         if message is None:
             return
 
-        # 服务端识别失败：必须让用户看得见，否则表现成“长按没反应”
-        if message.error:
-            logger.warning(f"服务端识别失败: {message.error}")
-            if message.task_id not in self._error_notified:
-                self._error_notified.add(message.task_id)
-                console.print(f'    识别失败：{message.error}', style='bold red', markup=False)
-                _show_asr_error_toast(message.error)
+        # 终态成功判定：仅 status=ok 且非空文本可交付。
+        # 空结果、引擎错误、no_input/no_speech/no_text/cancelled 都不得打字、
+        # 回车、调用 LLM、发 UDP 或生成日记。
+        deliverable = bool(message.text and message.text.strip())
+        success = message.status == 'ok' and deliverable
+        non_success = message.status in ('no_input', 'no_speech', 'no_text', 'cancelled')
+
+        if not success:
+            if message.status == 'failed' or (message.status == 'ok' and message.error):
+                # 引擎异常（含旧服务端只填 error 的帧）：保持原 toast 行为
+                logger.warning(f"服务端识别失败: {message.error}")
+                if message.task_id not in self._error_notified:
+                    self._error_notified.add(message.task_id)
+                    console.print(f'    识别失败：{message.error}', style='bold red', markup=False)
+                    _show_asr_error_toast(message.error)
+            if non_success:
+                # 分类终态：按状态显示，不当引擎异常（error 只是给旧端看的文案）
+                label = {
+                    'no_input': '无有效输入',
+                    'no_speech': '未检测到语音',
+                    'no_text': '识别未产出文本',
+                    'cancelled': '已取消',
+                }.get(message.status, message.status)
+                logger.info(f"识别终态：{message.status}（{message.error or label}）")
+                if message.task_id not in self._error_notified:
+                    self._error_notified.add(message.task_id)
+                    console.print(f'    {label}', style='yellow', markup=False)
+            else:
+                # status=ok 但文本空白：无可交付文本，不谎报引擎异常
+                logger.info("识别终态：ok 但文本为空，无可交付内容")
+                if message.task_id not in self._error_notified:
+                    self._error_notified.add(message.task_id)
+                    console.print('    无可交付文本', style='yellow', markup=False)
             if message.is_final:
                 self._error_notified.discard(message.task_id)
                 self.state.pop_audio_file(message.task_id)
