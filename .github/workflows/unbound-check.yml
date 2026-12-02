@@ -27,6 +27,19 @@ jobs:
         run: python tests/b_session_io_regressions.py
       - name: Engine lifecycle regressions (C)
         run: python tests/c_engine_lifecycle_regressions.py
+      # 后续批次测试：文件存在才跑，避免分支未含该文件时红
+      - name: Session deadline/cancel regressions (B2)
+        if: ${{ hashFiles('tests/b2_deadline_regressions.py') != '' }}
+        run: python tests/b2_deadline_regressions.py
+      - name: Crisp HTTP regressions (C2)
+        if: ${{ hashFiles('tests/c2_crisp_http_regressions.py') != '' }}
+        run: python tests/c2_crisp_http_regressions.py
+      - name: LAN v2 pairing regressions (D2)
+        if: ${{ hashFiles('tests/d2_lan_pairing_regressions.py') != '' }}
+        run: python tests/d2_lan_pairing_regressions.py
+      - name: On-device ASR regressions (E)
+        if: ${{ hashFiles('tests/e_onsite_asr_regressions.py') != '' }}
+        run: python tests/e_onsite_asr_regressions.py
 
   pyright:
     runs-on: ubuntu-latest
