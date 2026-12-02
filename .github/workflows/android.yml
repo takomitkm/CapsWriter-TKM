@@ -28,17 +28,18 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install platform and build-tools
-        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+      - name: Install Android platform and build-tools
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}" >> "$GITHUB_ENV"
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Unit tests (CommitGuard)
-        run: ./gradlew :app:testDebugUnitTest --no-daemon --console=plain
+        run: sh gradlew :app:testDebugUnitTest --no-daemon --console=plain
 
       - name: Assemble debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon --console=plain
+        run: sh gradlew :app:assembleDebug --no-daemon --console=plain
 
       - name: Upload test report
         if: always()
