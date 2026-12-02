@@ -42,6 +42,7 @@ class Task:
     language: str = 'auto'
     samplerate: int = 16000
     command: str = ''           # 特殊命令，如 'gpu_boost' / 'gpu_unboost'
+    redact: bool = False        # True 时日志/控制台不得输出转写文本（LAN v2 隐私）
 
 
 @dataclass
@@ -99,6 +100,8 @@ class Result:
     status: str = 'ok'
     # 稳定错误码（见类文档）
     code: str = ''
+    # 隐私标记：True 时不把转写文本写入日志/控制台（LAN v2）
+    redact: bool = False
 
 @dataclass
 class RecognitionSession:

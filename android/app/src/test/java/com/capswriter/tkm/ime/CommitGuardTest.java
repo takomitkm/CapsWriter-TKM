@@ -76,4 +76,34 @@ public class CommitGuardTest {
         // 数字类输入（class=NUMBER=0x2）不是密码，允许
         assertTrue(g.allowCommit(gen, 0x00000002, false));
     }
+
+    @Test
+    public void invalidatePendingRejectsInFlightCommit() {
+        CommitGuard g = new CommitGuard();
+        int gen = g.startInput();
+        // 模拟：点击瞬间捕获 gen，随后窗口隐藏 / 权限被撤销 / 触摸取消
+        g.invalidatePending();
+        assertFalse("失效后的提交必须被拒绝", g.allowCommit(gen, text(VAR_NORMAL), false));
+    }
+
+    @Test
+    public void invalidatePendingKeepsSessionUsable() {
+        CommitGuard g = new CommitGuard();
+        g.startInput();
+        g.invalidatePending();
+        // 输入会话还在：新的点击应当仍然可以提交
+        assertTrue(g.isActive());
+        int fresh = g.currentGeneration();
+        assertTrue(g.allowCommit(fresh, text(VAR_NORMAL), false));
+    }
+
+    @Test
+    public void invalidatePendingStillBlocksPassword() {
+        CommitGuard g = new CommitGuard();
+        g.startInput();
+        g.invalidatePending();
+        int fresh = g.currentGeneration();
+        assertFalse(g.allowCommit(fresh, text(VAR_PASSWORD), false));
+        assertFalse(g.allowCommit(fresh, text(VAR_NORMAL), true));
+    }
 }
