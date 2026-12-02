@@ -2,6 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:label="CapsWriter TKM"
@@ -16,6 +17,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 运行时权限请求必须由可见 Activity 发起（IME 服务无法弹系统对话框）。
+             不能加 noHistory：系统权限对话框盖上来时 Activity 会被 finish，
+             回调就丢了。透明主题 + 自己 finish() 即可。 -->
+        <activity
+            android:name=".permission.PermissionActivity"
+            android:exported="false"
+            android:label="CapsWriter 权限"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <service
             android:name=".VoiceImeService"

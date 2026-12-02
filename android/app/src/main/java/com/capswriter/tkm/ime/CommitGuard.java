@@ -7,6 +7,11 @@ package com.capswriter.tkm.ime;
  *  - 代次：每次 startInput 递增，finish/hide 后旧代次的提交一律拒绝；
  *  - 密码框 / 禁止个性化学习：拒绝提交；
  *  - 一次提交：调用方负责保证 commitText 只调用一次，本类只做准入判断。
+ *
+ * D1 录音会话复用同一套代次机制：
+ *  - {@link #invalidatePending()} 用于「会话失效但编辑器还在」的场景
+ *    （窗口隐藏 / 权限被撤销 / 触摸取消）：代次递增，在途结果作废，
+ *    但不结束编辑器会话（窗口重新显示后仍可再次提交）。
  */
 public final class CommitGuard {
 
@@ -22,6 +27,17 @@ public final class CommitGuard {
     /** 结束当前编辑器会话，代次递增使旧提交失效。 */
     public void finishInput() {
         active = false;
+        ++generation;
+    }
+
+    /**
+     * 会话失效但编辑器会话保留：代次递增，使在途结果作废。
+     *
+     * 用于窗口隐藏、权限被撤销、触摸取消等场景——
+     * 这些场景里录音必须立刻停、任务要取消、迟到的识别结果要丢弃，
+     * 但用户把输入法重新拉起来后仍然可以继续用。
+     */
+    public void invalidatePending() {
         ++generation;
     }
 
