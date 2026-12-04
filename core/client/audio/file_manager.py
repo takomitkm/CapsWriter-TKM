@@ -8,10 +8,13 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import shutil
 import tempfile
 import time
+import uuid
 import wave
 from os import makedirs
 from pathlib import Path
@@ -48,6 +51,13 @@ class AudioFileManager:
         self.channels: int = 1
         self._pcm_chunks: list = []  # 可恢复 WAV 的 PCM16LE 累积块
         self._has_ffmpeg = shutil.which('ffmpeg') is not None
+        # P0-2：录音过程中持续落盘的 PCM 与元数据（崩溃后可恢复）
+        self._pcm_path: Optional[Path] = None
+        self._meta_path: Optional[Path] = None
+        self._pcm_handle = None
+        self._meta: dict = {}
+        self._written_bytes: int = 0
+        self._last_checkpoint: float = 0.0
 
         if self._has_ffmpeg:
             logger.debug("检测到 FFmpeg，将使用 MP3 格式保存录音")
@@ -79,6 +89,25 @@ class AudioFileManager:
         # 创建临时文件名
         file_path = tempfile.mktemp(prefix=f'({time_ymdhms})', dir=folder_path)
         file_path = Path(file_path)
+
+        # P0-2：先建 .pcm.part（UUID 独占创建），录音期间持续写入并做检查点。
+        # 即使进程崩溃，这个文件 + 元数据也能恢复出可播放的 WAV。
+        self._pcm_path = folder_path / f'.({time_ymdhms}) {uuid.uuid4().hex[:12]}.pcm.part'
+        self._meta_path = self._pcm_path.with_name(self._pcm_path.name + '.json')
+        self._pcm_handle = open(self._pcm_path, 'xb')
+        self._meta = {
+            'version': 1,
+            'status': 'recording',
+            'created': time.time(),
+            'time_start': float(time_start),
+            'sample_rate': self.SAMPLE_RATE,
+            'channels': int(channels),
+            'bytes': 0,
+            'chunks': 0,
+        }
+        self._written_bytes = 0
+        self._last_checkpoint = time.monotonic()
+        self._write_meta()
 
         if self._has_ffmpeg:
             # 使用 FFmpeg 输出 MP3
@@ -120,7 +149,15 @@ class AudioFileManager:
             return
 
         # 可恢复 WAV：保留 PCM16LE，供 publish_wav 独立生成/校验
-        self._pcm_chunks.append((data * (2**15 - 1)).astype(np.int16).tobytes())
+        pcm_bytes = (data * (2**15 - 1)).astype(np.int16).tobytes()
+        self._pcm_chunks.append(pcm_bytes)
+        if self._pcm_handle is not None:
+            try:
+                self._pcm_handle.write(pcm_bytes)
+                self._written_bytes += len(pcm_bytes)
+            except OSError as exc:
+                logger.error(f"写入录音检查点失败: {exc}")
+        self._maybe_checkpoint()
 
         if isinstance(self.file_handle, Popen):
             # FFmpeg 进程
@@ -131,12 +168,111 @@ class AudioFileManager:
             int_data = (data * (2**15 - 1)).astype(np.int16).tobytes()
             self.file_handle.writeframes(int_data)
 
+    def _write_meta(self) -> None:
+        """原子写元数据（同目录临时文件 + os.replace + fsync）。"""
+        if self._meta_path is None:
+            return
+        tmp = self._meta_path.with_name(self._meta_path.name + '.tmp')
+        self._meta['bytes'] = self._written_bytes
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            json.dump(self._meta, fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self._meta_path)
+
+    def _maybe_checkpoint(self) -> None:
+        now = time.monotonic()
+        if now - self._last_checkpoint < 1.0:
+            return
+        self._checkpoint()
+
+    def _checkpoint(self) -> None:
+        """刷 PCM 到磁盘并原子更新元数据。"""
+        if self._pcm_handle is not None:
+            try:
+                self._pcm_handle.flush()
+                os.fsync(self._pcm_handle.fileno())
+            except OSError as exc:
+                logger.error(f"刷新录音检查点失败: {exc}")
+        try:
+            self._write_meta()
+        except OSError as exc:
+            logger.error(f"更新录音元数据失败: {exc}")
+        self._last_checkpoint = time.monotonic()
+
+    @classmethod
+    def recover_pending(cls, root: Path = None, limit: int = 200) -> dict:
+        """扫描未完成的 .pcm.part，导出可播放的 WAV 并报告异常。
+
+        只导出与元数据一致、按帧对齐、长度非零的样本；不猜格式。
+        """
+        root = Path(root) if root else Path.cwd()
+        report = {'recovered': [], 'orphans': [], 'bad': []}
+        try:
+            parts = list(root.glob('**/*.pcm.part'))[:limit]
+        except OSError as exc:
+            logger.error(f"扫描录音恢复文件失败: {exc}")
+            return report
+        for part in parts:
+            meta_path = part.with_name(part.name + '.json')
+            if not meta_path.is_file():
+                report['orphans'].append(str(part))
+                continue
+            try:
+                meta = json.loads(meta_path.read_text(encoding='utf-8'))
+                rate = int(meta['sample_rate'])
+                channels = int(meta['channels'])
+                declared = int(meta.get('bytes', 0))
+            except Exception:
+                report['bad'].append(str(part))
+                continue
+            if rate <= 0 or channels <= 0:
+                report['bad'].append(str(part))
+                continue
+            try:
+                raw = part.read_bytes()
+            except OSError:
+                report['bad'].append(str(part))
+                continue
+            usable = min(len(raw), declared)
+            frame_bytes = 2 * channels
+            usable -= usable % frame_bytes
+            if usable <= 0:
+                report['orphans'].append(str(part))
+                continue
+            out = part.with_name(
+                'recover-' + part.stem.strip('.').replace(' ', '_') + '.wav')
+            try:
+                with wave.open(str(out), 'wb') as w:
+                    w.setnchannels(channels)
+                    w.setsampwidth(2)
+                    w.setframerate(rate)
+                    w.writeframes(raw[:usable])
+                with wave.open(str(out), 'rb') as w:
+                    if w.getnframes() <= 0:
+                        raise ValueError('0 frames')
+            except Exception:
+                report['bad'].append(str(part))
+                continue
+            report['recovered'].append(str(out))
+        if any(report.values()):
+            logger.warning(
+                f"录音恢复扫描: 恢复 {len(report['recovered'])} 个, "
+                f"孤立 {len(report['orphans'])} 个, 损坏 {len(report['bad'])} 个")
+        return report
+
     def publish_wav(self) -> Optional[Path]:
         """独立生成可恢复 WAV：独占创建、写 PCM16LE、校验可读与样本数。
 
         不覆盖同名；失败返回 None 并保留已有文件。
         """
-        if not self._pcm_chunks:
+        part_bytes = b''
+        if self._pcm_path is not None and self._pcm_path.is_file():
+            try:
+                part_bytes = self._pcm_path.read_bytes()
+            except OSError:
+                part_bytes = b''
+        if not part_bytes and not self._pcm_chunks:
             return None
         base = self.file_path.parent if self.file_path else Path() / 'recover'
         base.mkdir(parents=True, exist_ok=True)
@@ -148,8 +284,15 @@ class AudioFileManager:
                         w.setnchannels(self.channels)
                         w.setsampwidth(2)
                         w.setframerate(self.SAMPLE_RATE)
-                        for chunk in self._pcm_chunks:
-                            w.writeframes(chunk)
+                        if part_bytes:
+                            # 以 .pcm.part 的实际落盘字节为准（检查点已 fsync），
+                            # 内存中的 _pcm_chunks 只作为回退。
+                            frame = 2 * max(1, self.channels)
+                            usable = len(part_bytes) - (len(part_bytes) % frame)
+                            w.writeframes(part_bytes[:usable])
+                        else:
+                            for chunk in self._pcm_chunks:
+                                w.writeframes(chunk)
             except FileExistsError:
                 continue
             except Exception as e:
@@ -185,6 +328,20 @@ class AudioFileManager:
         """
         if self.file_handle is None:
             return self.file_path
+
+        # P0-2：完成时先做最后一次检查点并标记 complete，再关句柄
+        try:
+            self._checkpoint()
+            self._meta['status'] = 'complete'
+            self._write_meta()
+        except Exception as exc:
+            logger.error(f"完成录音检查点失败: {exc}")
+        if self._pcm_handle is not None:
+            try:
+                self._pcm_handle.close()
+            except OSError:
+                pass
+            self._pcm_handle = None
 
         try:
             if isinstance(self.file_handle, Popen):

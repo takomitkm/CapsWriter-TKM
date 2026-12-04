@@ -124,6 +124,19 @@ class CapsWriterClient:
         # 注册退出函数
         register_signal(self.stop)
 
+        # P0-2：启动时扫描上次异常退出留下的 .pcm.part，导出可播放 WAV。
+        # 只做本地导出，不自动重传、不占主线程之前的关键路径。
+        if getattr(Config, 'save_audio', False):
+            try:
+                from core.client.audio.file_manager import AudioFileManager
+                report = AudioFileManager.recover_pending(Path.cwd())
+                if report['recovered']:
+                    console.print(
+                        f'[yellow]发现 {len(report["recovered"])} 段未完成录音，'
+                        f'已恢复到 assets：{report["recovered"]}')
+            except Exception as exc:  # 恢复失败不能挡住启动
+                logger.error(f'录音恢复扫描失败: {exc}')
+
         files = [Path(f) for f in sys.argv[1:] if os.path.exists(f)]
 
         if files:

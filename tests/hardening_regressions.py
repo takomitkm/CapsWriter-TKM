@@ -381,8 +381,101 @@ def p1_1_v1_validation() -> None:
         raise AssertionError(f'非法帧未被拒绝: {list(case)}')
 
 
+# ---------------------------------------------------------------- P0-2
+
+def p0_2_pcm_part_and_recovery() -> None:
+    """录音期间必须持续落盘 .pcm.part + 元数据；崩溃后可恢复出正确 WAV。"""
+    import json
+    import os
+    import tempfile
+    import wave
+
+    # 隔离加载 file_manager：直接 import core.client 会拉起整个客户端
+    # （markdown/tkhtmlview 等 Windows 依赖在 CI 上装不齐）
+    import importlib.util
+
+    pkg = types.ModuleType('_p02_probe')
+    pkg.__path__ = [str(ROOT / 'core' / 'client' / 'audio')]
+    pkg.logger = _Logger()
+    sys.modules['_p02_probe'] = pkg
+    if 'config_client' not in sys.modules:
+        sys.modules['config_client'] = types.SimpleNamespace(
+            ClientConfig=types.SimpleNamespace(audio_name_len=60))
+    spec = importlib.util.spec_from_file_location(
+        '_p02_probe.file_manager',
+        str(ROOT / 'core' / 'client' / 'audio' / 'file_manager.py'))
+    fm_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = fm_mod
+    spec.loader.exec_module(fm_mod)
+    AudioFileManager = fm_mod.AudioFileManager
+    import numpy as np
+
+    old_cwd = os.getcwd()
+    with tempfile.TemporaryDirectory() as tmp:
+        os.chdir(tmp)
+        try:
+            fm = AudioFileManager()
+            # 固定用 WAV 分支，避免测试机是否装 ffmpeg 影响结果
+            fm._has_ffmpeg = False
+            fm.create(1, time_start=1700000000.0)
+            part = fm._pcm_path
+            meta = fm._meta_path
+            assert part is not None and part.is_file(), '未创建 .pcm.part'
+            assert meta is not None and meta.is_file(), '未创建元数据'
+            assert part.name.endswith('.pcm.part') and uuid_like(part.name)
+
+            # 写两段：第一段 960 样本（20ms@48k），检查点后写第二段
+            fm.write(np.zeros(960, dtype=np.float32))
+            fm._last_checkpoint = 0.0  # 强制下次写触发检查点
+            fm.write(np.ones(960, dtype=np.float32) * 0.5)
+            data = json.loads(meta.read_text(encoding='utf-8'))
+            assert data['bytes'] == 960 * 2 * 2, data
+            assert data['status'] == 'recording'
+
+            # 模拟崩溃：不调用 finish，直接丢弃对象
+            fm._pcm_handle.flush()
+            fm._pcm_handle.close()
+            fm._pcm_handle = None
+            # 测试收尾：正常 wave 句柄也要关，否则 Windows 上目录删不掉
+            try:
+                fm.file_handle.close()
+            except Exception:
+                pass
+            fm.file_handle = None
+
+            report = AudioFileManager.recover_pending(Path(tmp))
+            assert len(report['recovered']) == 1, report
+            out = Path(report['recovered'][0])
+            with wave.open(str(out), 'rb') as w:
+                assert w.getnframes() == 1920, w.getnframes()
+                assert w.getframerate() == 48000 and w.getnchannels() == 1
+
+            # 孤立文件（无元数据）只报告，不猜格式
+            orphan = Path(tmp) / 'x.pcm.part'
+            orphan.write_bytes(bytes(8))
+            rep2 = AudioFileManager.recover_pending(Path(tmp))
+            assert str(orphan) in rep2['orphans'], rep2
+
+            # 尾块非整帧时按帧向下取整
+            part2 = Path(tmp) / 'y.pcm.part'
+            part2.write_bytes(bytes(7))   # 7 字节，1 帧=2 字节 -> 6
+            (Path(tmp) / 'y.pcm.part.json').write_text(json.dumps(
+                {'sample_rate': 48000, 'channels': 1, 'bytes': 7}), encoding='utf-8')
+            rep3 = AudioFileManager.recover_pending(Path(tmp))
+            assert any(p.endswith('.wav') for p in rep3['recovered']), rep3
+        finally:
+            os.chdir(old_cwd)
+
+
+def uuid_like(name: str) -> bool:
+    """文件名里应含 12 位十六进制 uuid 片段。"""
+    import re
+    return bool(re.search(r'[0-9a-f]{12}', name))
+
+
 def main() -> int:
     check('P1-2 设备索引传递', p1_2_device_index)
+    check('P0-2 PCM 检查点与恢复', p0_2_pcm_part_and_recovery)
     check('P1-1 会话按 socket+task 隔离', p1_1_session_isolation)
     check('P1-1 TaskBuffer 按 socket+task 分桶', p1_1_task_buffer_isolation)
     check('P1-1 v1 输入校验', p1_1_v1_validation)
