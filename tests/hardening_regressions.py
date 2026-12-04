@@ -252,8 +252,140 @@ def p0_4_pending_keeps_window() -> None:
     assert st.pending_tasks['t1'][1] == '123|notepad.exe', '二次登记把窗口签名清空了'
 
 
+# ---------------------------------------------------------------- P1-1
+
+def p1_1_session_isolation() -> None:
+    """两个连接用同一个 task_id 必须各自独立，不混会话。"""
+    src = ROOT / 'core' / 'server' / 'state.py'
+    tree = ast.parse(src.read_text(encoding='utf-8'))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'WorkerState')
+    wanted = [n for n in cls.body
+              if isinstance(n, ast.FunctionDef) and n.name in ('get_session', 'cleanup_sessions')]
+    class _RecognitionSession:
+        def __init__(self, task_id=None, result=None):
+            self.task_id, self.result = task_id, result
+
+    class _Result:
+        def __init__(self, task_id='', socket_id='', type=''):
+            self.task_id, self.socket_id, self.type = task_id, socket_id, type
+
+    ns = {'Dict': dict, 'ListProxy': object,
+          'RecognitionSession': _RecognitionSession, 'Result': _Result}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[])),
+                 str(src), 'exec'), ns)
+
+    class FakeSession:
+        def __init__(self, task_id, result):
+            self.task_id = task_id
+            self.result = result
+
+    class FakeResult:
+        def __init__(self, task_id, socket_id, type):
+            self.task_id, self.socket_id, self.type = task_id, socket_id, type
+
+    class FakeState:
+        def __init__(self):
+            self.sessions = {}
+
+        get_session = ns['get_session']
+        cleanup_sessions = ns['cleanup_sessions']
+
+    st = FakeState()
+    a = st.get_session('same-id', 'sock-a', 'mic')
+    b = st.get_session('same-id', 'sock-b', 'mic')
+    assert a is not b, '同 task_id 不同 socket 必须得到不同会话'
+    assert a.result.socket_id == 'sock-a' and b.result.socket_id == 'sock-b'
+    assert len(st.sessions) == 2, st.sessions.keys()
+
+    # 同 socket 同 id 复用同一会话
+    assert st.get_session('same-id', 'sock-a', 'mic') is a
+
+
+def p1_1_task_buffer_isolation() -> None:
+    """TaskBuffer 必须按 (socket_id, task_id) 分桶。"""
+    from collections import OrderedDict, deque
+    src = ROOT / 'core' / 'server' / 'worker' / 'task_handler.py'
+    tree = ast.parse(src.read_text(encoding='utf-8'))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'TaskBuffer')
+    ns = {'OrderedDict': OrderedDict, 'deque': deque, 'logger': _Logger(),
+          'WorkerState': object}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])),
+                 str(src), 'exec'), ns)
+    TaskBuffer = ns['TaskBuffer']
+
+    class FakeWorkerState:
+        def __init__(self):
+            self.sessions = {}
+
+        def get_session(self, tid, sid='', source=''):
+            self.sessions[(sid, tid)] = object()
+
+    buf = TaskBuffer(FakeWorkerState())
+    t1 = types.SimpleNamespace(task_id='dup', socket_id='s1', type='mic')
+    t2 = types.SimpleNamespace(task_id='dup', socket_id='s2', type='mic')
+    buf.enqueue(t1)
+    buf.enqueue(t2)
+    assert len(buf._buffers) == 2, f'应有两个独立桶，实得 {list(buf._buffers)}'
+    got = {buf.pop().socket_id, buf.pop().socket_id}
+    assert got == {'s1', 's2'}, got
+
+
+def p1_1_v1_validation() -> None:
+    """非法 v1 帧必须被拒绝，不进识别队列。"""
+    import base64
+    import struct
+
+    src = ROOT / 'core' / 'server' / 'connection' / 'ws_recv.py'
+    tree = ast.parse(src.read_text(encoding='utf-8'))
+    wanted = []
+    for n in tree.body:
+        if isinstance(n, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id.startswith(('MAX_', 'MIN_'))
+                for t in n.targets):
+            wanted.append(n)
+        elif isinstance(n, ast.ClassDef) and n.name == 'AudioMessageError':
+            wanted.append(n)
+        elif isinstance(n, ast.FunctionDef) and n.name in ('_is_finite_float32', 'validate_v1_message'):
+            wanted.append(n)
+    ns = {'b64decode': lambda data, validate=False: base64.b64decode(data, validate=validate),
+          'AudioMessage': object}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[])),
+                 str(src), 'exec'), ns)
+    validate = ns['validate_v1_message']
+    Error = ns['AudioMessageError']
+
+    def msg(**kw):
+        base = dict(source='mic', seg_duration=2.0, seg_overlap=0.0,
+                    data=base64.b64encode(struct.pack('<4f', 0.1, 0.2, 0.3, 0.4)).decode())
+        base.update(kw)
+        return types.SimpleNamespace(**base)
+
+    validate(msg())  # 正常帧不抛
+
+    bad = [
+        dict(source='cloud'),
+        dict(seg_duration=0.5),                      # 低于 1s
+        dict(seg_duration=90.0),                     # 高于 60s
+        dict(seg_overlap=2.0),                       # overlap >= seg
+        dict(seg_overlap=6.0),                       # overlap > 5s
+        dict(data='!!!'),                            # 非 base64
+        dict(data=base64.b64encode(b'abc').decode()),  # 非 4 字节倍数
+        dict(data=base64.b64encode(struct.pack('<f', float('nan'))).decode()),
+        dict(data=base64.b64encode(b'x' * (6 * 1024 * 1024 + 4)).decode()),
+    ]
+    for case in bad:
+        try:
+            validate(msg(**case))
+        except Error:
+            continue
+        raise AssertionError(f'非法帧未被拒绝: {list(case)}')
+
+
 def main() -> int:
     check('P1-2 设备索引传递', p1_2_device_index)
+    check('P1-1 会话按 socket+task 隔离', p1_1_session_isolation)
+    check('P1-1 TaskBuffer 按 socket+task 分桶', p1_1_task_buffer_isolation)
+    check('P1-1 v1 输入校验', p1_1_v1_validation)
     check('P0-4 pending 保留窗口签名', p0_4_pending_keeps_window)
     check('P0-4 窗口签名捕获与送字前复核', p0_4_window_signature_installed)
     check('P0-4 剪贴板不被覆盖', p0_4_clipboard_not_clobbered)

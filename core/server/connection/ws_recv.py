@@ -24,6 +24,74 @@ from .. import logger
 status_mic = Status('正在接收音频', spinner='point')
 
 
+# v1 输入上限（P1-1）。数值来自计划：单帧 6 MiB 覆盖现有 file 的
+# 5,120,000 Base64 字节；分段 1–60 s，overlap < seg_duration 且 ≤ 5 s。
+MAX_FRAME_B64_BYTES = 6 * 1024 * 1024
+MIN_SEG_SECONDS = 1.0
+MAX_SEG_SECONDS = 60.0
+MAX_OVERLAP_SECONDS = 5.0
+
+
+class AudioMessageError(ValueError):
+    """v1 消息不合契约。调用方应拒绝该帧，不进入识别队列。"""
+
+
+def _is_finite_float32(raw: bytes) -> bool:
+    """抽样检查 float32 是否有限（NaN/Inf 会让识别引擎行为失控）。
+
+    全量检查 6 MiB 帧太贵；小帧全查，大帧按步长抽查头部/尾部与均匀采样。
+    """
+    import math
+    import struct
+
+    count = len(raw) // 4
+    if count == 0:
+        return True
+    if count <= 16384:
+        indices = range(count)
+    else:
+        step = max(1, count // 16384)
+        indices = list(range(0, count, step)) + [count - 1]
+    for i in indices:
+        value = struct.unpack_from('<f', raw, i * 4)[0]
+        if not math.isfinite(value):
+            return False
+    return True
+
+
+def validate_v1_message(msg: AudioMessage) -> None:
+    """校验一条 v1 音频消息；不合格抛 AudioMessageError。"""
+    if msg.source not in ('mic', 'file'):
+        raise AudioMessageError(f'unsupported source: {msg.source!r}')
+
+    try:
+        seg = float(msg.seg_duration)
+        overlap = float(msg.seg_overlap)
+    except (TypeError, ValueError):
+        raise AudioMessageError('seg_duration/seg_overlap 必须是数字') from None
+    if not (MIN_SEG_SECONDS <= seg <= MAX_SEG_SECONDS):
+        raise AudioMessageError(
+            f'seg_duration 越界: {seg}（允许 {MIN_SEG_SECONDS}–{MAX_SEG_SECONDS}s）')
+    if not (0.0 <= overlap < seg) or overlap > MAX_OVERLAP_SECONDS:
+        raise AudioMessageError(f'seg_overlap 非法: {overlap}')
+
+    if not isinstance(msg.data, str):
+        raise AudioMessageError('data 必须是 base64 字符串')
+    encoded = msg.data
+    if len(encoded) > MAX_FRAME_B64_BYTES:
+        raise AudioMessageError(f'单帧超过上限 {MAX_FRAME_B64_BYTES} 字节')
+    if len(encoded) % 4 != 0:
+        raise AudioMessageError('base64 长度必须是 4 的倍数')
+    try:
+        raw = b64decode(encoded, validate=True)
+    except Exception as exc:  # binascii.Error 等
+        raise AudioMessageError(f'base64 解码失败: {exc}') from None
+    if len(raw) % 4 != 0:
+        raise AudioMessageError('PCM 字节数必须是 4 的倍数（float32）')
+    if not _is_finite_float32(raw):
+        raise AudioMessageError('PCM 含 NaN/Inf')
+
+
 class AudioCache:
     """
     音频缓冲区
@@ -34,6 +102,9 @@ class AudioCache:
         self.chunks: bytes = b''    # 音频数据缓冲
         self.offset: float = 0.0    # 当前偏移时间（秒）
         self.byte_count: int = 0    # 累计接收字节数
+        # 当前正在接收的 task_id：v1 同 socket 一次只允许一个任务，
+        # 旧任务未结束就换 id 会混音（P1-1）。
+        self.task_id: str = ''
 
     @property
     def duration(self) -> float:
@@ -50,6 +121,7 @@ class AudioCache:
         self.chunks = b''
         self.offset = 0.0
         self.byte_count = 0
+        self.task_id = ''
 
 
 async def message_handler(websocket, msg: AudioMessage, cache: AudioCache, app) -> None:
@@ -58,11 +130,18 @@ async def message_handler(websocket, msg: AudioMessage, cache: AudioCache, app) 
 
     根据消息中的分段参数，将音频数据分段后提交到识别队列。
     """
+    validate_v1_message(msg)
+    if cache.chunks and cache.task_id and cache.task_id != msg.task_id:
+        raise AudioMessageError(
+            f'同连接不允许并行任务: 正在接收 {cache.task_id}，收到 {msg.task_id}')
+
     queue_in = app.state.queue_in
 
     global status_mic
     is_start = not bool(cache.chunks)
     socket_id = str(websocket.id)
+    if is_start:
+        cache.task_id = msg.task_id
 
     # 麦克风首次消息 → GPU 加速
     if is_start and msg.source == 'mic' and Config.gpu_boost_enabled:

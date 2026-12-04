@@ -21,42 +21,46 @@ from . import logger
 
 
 class TaskBuffer:
-    """按 task_id 分组缓冲，支持跨 session 轮转出队。"""
+    """按 (socket_id, task_id) 分组缓冲，支持跨 session 轮转出队。
+
+    只按 task_id 分组时，两个连接使用同一个 UUID 会把音频混进同一会话，
+    结果也可能回错客户端（P1-1）。
+    """
     def __init__(self, state: WorkerState):
         self.state = state
-        self._buffers: OrderedDict[str, deque] = OrderedDict()
+        self._buffers: OrderedDict[tuple, deque] = OrderedDict()
 
     def enqueue(self, task):
-        """将任务放入对应 task_id 的缓冲尾部（同 session 内 FIFO）。
-        首次遇到新 task_id 时预创建 session。"""
-        tid = task.task_id
-        if tid not in self._buffers:
-            self._buffers[tid] = deque()
-            self.state.get_session(tid, task.socket_id, task.type)
-        self._buffers[tid].append(task)
+        """将任务放入对应 (socket_id, task_id) 的缓冲尾部（同 session 内 FIFO）。
+        首次遇到新 session 时预创建会话。"""
+        key = (task.socket_id, task.task_id)
+        if key not in self._buffers:
+            self._buffers[key] = deque()
+            self.state.get_session(task.task_id, task.socket_id, task.type)
+        self._buffers[key].append(task)
 
     def pop(self):
         """取出最老 session 的下一个任务（跨 session 公平轮转，session 内 FIFO）。"""
         if not self._buffers:
             return None
 
-        tid, buf = next(iter(self._buffers.items()))
+        key, buf = next(iter(self._buffers.items()))
         task = buf.popleft()
 
         if not buf:
-            del self._buffers[tid]
+            del self._buffers[key]
         else:
             # 该 session 仍有待处理任务：移到末尾，让其他 session 轮到
-            self._buffers.move_to_end(tid)
+            self._buffers.move_to_end(key)
 
         return task
 
     def cleanup_tasks(self):
         """清理已断开连接的 session 的缓冲任务。"""
-        for tid in list(self._buffers):
-            if tid not in self.state.sessions:
-                logger.debug(f"清理断开连接的 session: {tid[:8]}")
-                del self._buffers[tid]
+        for key in list(self._buffers):
+            if key not in self.state.sessions:
+                logger.debug(f"清理断开连接的 session: {key[1][:8]}")
+                del self._buffers[key]
 
     @property
     def is_empty(self) -> bool:
@@ -83,9 +87,9 @@ class TaskHandler:
 
         self.buffer = TaskBuffer(state)
         self.gpu_boost = GpuBoostManager(state)
-        # 首次失败即终结的 task_id：迟到片一律丢弃，不重建会话、不改写结果。
-        # 值为该任务所属 socket_id，连接清理时连带解除，不永久占用
-        self._failed_tasks: dict[str, str] = {}
+        # 首次失败即终结的任务：键 (socket_id, task_id)，迟到片一律丢弃，
+        # 不重建会话、不改写结果。值为该任务所属 socket_id，连接清理时连带解除。
+        self._failed_tasks: dict[tuple, str] = {}
 
     def set_engine(self, recognizer, punc_model=None, aligner=None):
         """注入识别引擎实例并初始化管线"""
@@ -117,7 +121,7 @@ class TaskHandler:
                 return False
 
             # 已失败终结的任务：丢弃迟到片，不重建会话
-            if self.is_failed_task(task.task_id):
+            if self.is_failed_task(task.socket_id, task.task_id):
                 logger.debug(f"丢弃已失败任务的迟到片: {task.task_id[:8]}")
                 continue
 
@@ -129,14 +133,15 @@ class TaskHandler:
             # 任务进入缓冲区
             self.buffer.enqueue(task)
 
-    def is_failed_task(self, task_id: str) -> bool:
-        """该 task_id 是否已被终结（首个不可恢复失败后，迟到片一律丢弃）。"""
-        sid = self._failed_tasks.get(task_id)
+    def is_failed_task(self, socket_id: str, task_id: str) -> bool:
+        """该 (socket_id, task_id) 是否已被终结（首个不可恢复失败后，迟到片丢弃）。"""
+        key = (socket_id, task_id)
+        sid = self._failed_tasks.get(key)
         if sid is None:
             return False
         # 连接已断连则锁定不再滞留
         if sid not in self.sockets_id:
-            self._failed_tasks.pop(task_id, None)
+            self._failed_tasks.pop(key, None)
             return False
         return True
 
@@ -145,9 +150,9 @@ class TaskHandler:
         self.state.cleanup_sessions(self.sockets_id)
         self.buffer.cleanup_tasks()
         # 失败锁定只随所属连接解除：连接已断则不再需要滞留
-        stale = [tid for tid, sid in self._failed_tasks.items() if sid not in self.sockets_id]
+        stale = [key for key, sid in self._failed_tasks.items() if sid not in self.sockets_id]
         for tid in stale:
-            self._failed_tasks.pop(tid, None)
+            self._failed_tasks.pop(key, None)
 
     def cleanup_engines(self):
         """闲置资源清理：对齐器卸载 + GPU 加速取消。"""
@@ -165,7 +170,7 @@ class TaskHandler:
         首个不可恢复失败即失败：发终帧、移除会话，迟到的片不再能改写结果。
         """
         # 已终结任务的迟到片：直接丢弃，不重建会话、不产生第二帧
-        if self.is_failed_task(task.task_id):
+        if self.is_failed_task(task.socket_id, task.task_id):
             logger.debug(f"丢弃已失败任务的迟到片: {task.task_id[:8]}")
             return
 
@@ -186,11 +191,11 @@ class TaskHandler:
             result.status = 'failed'
             result.code = getattr(e, 'code', 'engine_error')
             result.error = f"{type(e).__name__}: {e}"
-            self._failed_tasks[task.task_id] = task.socket_id
+            self._failed_tasks[(task.socket_id, task.task_id)] = task.socket_id
         # Queue 在后台序列化，会话结果必须先快照，避免被后续分片改写。
         self.queue_out.put(deepcopy(result))
         if result.is_final:
-            self.state.sessions.pop(task.task_id, None)
+            self.state.sessions.pop((task.socket_id, task.task_id), None)
 
     def loop(self):
         """核心任务循环：drain 队列 → 清理断连 → 轮转执行一个。"""
