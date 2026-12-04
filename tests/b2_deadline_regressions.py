@@ -293,6 +293,7 @@ def build_runtime():
     sys.modules['core.client.output.text_output'] = text_output
     window = types.ModuleType('core.tools.window_detector')
     set_attr(window, 'get_active_window_info', lambda: {'process_name': ''})
+    set_attr(window, 'window_signature', lambda info: '')
     sys.modules['core.tools.window_detector'] = window
     keyboard = types.ModuleType('keyboard')
     set_attr(keyboard, 'press_and_release', lambda key: None)
@@ -619,6 +620,9 @@ def launch_registers_pending_case(runtime):
         'time': time,
         'uuid': types.SimpleNamespace(uuid1=lambda: 'launch-task'),
         'logger': Logger(),
+        # P0-4：launch 现在会捕获窗口签名，测试桩提供同签名函数
+        'get_active_window_info': lambda: {},
+        'window_signature': lambda info: '',
     }
     launch = extract_class_method(ROOT / 'core' / 'client' / 'shortcut' / 'task.py',
                                   'ShortcutTask', 'launch', namespace)

@@ -309,6 +309,7 @@ def client_contract_cases():
 
     win = types.ModuleType('core.tools.window_detector')
     win.get_active_window_info = lambda: {}
+    win.window_signature = lambda info: ''
     sys.modules['core.tools.window_detector'] = win
 
     kbd = types.ModuleType('keyboard')
@@ -386,7 +387,7 @@ def client_contract_cases():
         app_state = types.SimpleNamespace(
             pop_audio_file=lambda tid: popped.append(tid) or None,
             set_output_text=lambda t: None,
-            pending_tasks={'t1': (0, 'win-A')},
+            pending_tasks={'t1': (0, '')},
             consume_final=consume_final,
             last_recognition_text=None, websocket=None, recording=False)
         app = types.SimpleNamespace(state=app_state, ws=None, hotword=HotwordSpy(),

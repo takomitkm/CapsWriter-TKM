@@ -100,6 +100,10 @@ class ClientState:
             connection_generation = existing[2]
         else:
             connection_generation = self.connection_generation
+        # 二次登记（launch 预登记后有 recorder 自登记）不带窗口时，
+        # 必须沿用首次捕获的窗口签名，否则会被覆盖成空、复核失效。
+        if not window_id and existing is not None and len(existing) > 1:
+            window_id = existing[1] or ''
         self.pending_tasks[task_id] = (generation, window_id, connection_generation)
         self.final_tombstones = {
             t for t in self.final_tombstones if t[0] != task_id

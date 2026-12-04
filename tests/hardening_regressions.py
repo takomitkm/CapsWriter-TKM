@@ -135,8 +135,128 @@ def p1_2_device_index() -> None:
     assert device_kw == 'device_index', f'sd.InputStream 的 device 实参应为 device_index，实得 {device_kw!r}'
 
 
+# ---------------------------------------------------------------- P0-4
+
+def p0_4_window_signature_installed() -> None:
+    """录音开始时必须捕获前台窗口签名，并登记到 pending。"""
+    task_src = (ROOT / 'core' / 'client' / 'shortcut' / 'task.py').read_text(encoding='utf-8')
+    tree = ast.parse(task_src)
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'ShortcutTask')
+    launch = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == 'launch')
+    body = ast.unparse(launch)
+    assert 'window_signature(get_active_window_info())' in body,         'launch() 未在录音开始时捕获窗口签名'
+    assert 'register_pending' in body and 'target_window' in body,         'launch() 未把窗口签名传给 register_pending'
+
+    rp_src = (ROOT / 'core' / 'client' / 'output' / 'result_processor.py').read_text(encoding='utf-8')
+    rp = ast.parse(rp_src)
+    proc = next(n for n in rp.body if isinstance(n, ast.ClassDef) and n.name == 'ResultProcessor')
+    handle = next(n for n in proc.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == '_handle_message')
+    hbody = ast.unparse(handle)
+    assert 'target_signature' in hbody and 'current_signature' in hbody,         '_handle_message 未复核窗口签名'
+    # 复核必须发生在 output/LLM 之前
+    idx_check = hbody.index('current_signature != target_signature')
+    idx_output = hbody.index('self.output.output') if 'self.output.output' in hbody else len(hbody)
+    assert idx_check < idx_output, '窗口复核必须在输出之前'
+
+    enter = next(n for n in rp.body if isinstance(n, ast.AsyncFunctionDef) and n.name == '_auto_enter')
+    ebody = ast.unparse(enter)
+    assert 'window_signature' in ebody, '_auto_enter 未复核窗口'
+    assert 'return' in ebody, '_auto_enter 未在窗口变化时取消'
+
+
+def p0_4_clipboard_not_clobbered() -> None:
+    """粘贴输出时，用户新复制的剪贴板内容不能被覆盖式还原弄丢。"""
+    import asyncio as _asyncio
+
+    src = ROOT / 'core' / 'client' / 'output' / 'text_output.py'
+    state = {'clip': 'user-old'}
+
+    class FakePyclip:
+        @staticmethod
+        def paste():
+            return state['clip'].encode('utf-8')
+
+        @staticmethod
+        def copy(value):
+            state['clip'] = value if isinstance(value, str) else str(value)
+
+    class FakeController:
+        def pressed(self, *a, **k):
+            return _NullCtx()
+
+        def tap(self, *a, **k):
+            pass
+
+    class _NullCtx:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *a):
+            return False
+
+    ns = {
+        'asyncio': _asyncio,
+        'pyclip': FakePyclip,
+        'pynput_keyboard': types.SimpleNamespace(Controller=FakeController, Key=types.SimpleNamespace(ctrl='ctrl', cmd='cmd')),
+        'platform': types.SimpleNamespace(system=lambda: 'Windows'),
+        'Config': types.SimpleNamespace(restore_clip=True),
+        'logger': _Logger(),
+        'TextOutput': object,
+    }
+    methods = extract_class_methods(src, 'TextOutput', ['_paste_text'], ns)
+
+    class Obj:
+        _paste_text = methods['_paste_text']
+
+    obj = Obj()
+
+    # 场景 1：用户没动剪贴板 → 应还原为旧内容
+    state['clip'] = 'user-old'
+    _asyncio.run(obj._paste_text('识别结果'))
+    assert state['clip'] == 'user-old', f'应还原旧剪贴板，实得 {state["clip"]!r}'
+
+    # 场景 2：用户在这 0.1s 内复制了新内容 → 不能覆盖
+    state['clip'] = 'user-old'
+    orig_copy = FakePyclip.copy
+
+    def copy_then_user(replace):
+        orig_copy(replace)
+        # 模拟用户立刻复制了别的东西
+        state['clip'] = 'user-new'
+
+    FakePyclip.copy = staticmethod(copy_then_user)
+    _asyncio.run(obj._paste_text('识别结果'))
+    assert state['clip'] == 'user-new', f'不得覆盖用户新剪贴板，实得 {state["clip"]!r}'
+    FakePyclip.copy = staticmethod(orig_copy)
+
+
+def p0_4_pending_keeps_window() -> None:
+    """recorder 的二次 register_pending 不得把 launch 捕获的窗口清空。"""
+    src = ROOT / 'core' / 'client' / 'state.py'
+    methods = extract_class_methods(src, 'ClientState', ['register_pending'], {'Dict': dict, 'Optional': object})
+
+    class FakeState:
+        def __init__(self):
+            self.pending_tasks = {}
+            self.attempt_outcomes = {}
+            self.connection_generation = 1
+            self.final_tombstones = set()
+
+        register_pending = methods['register_pending']
+
+    st = FakeState()
+    assert st.register_pending('t1', 5, '123|notepad.exe') is True
+    assert st.pending_tasks['t1'][1] == '123|notepad.exe'
+    # 二次登记不传窗口
+    assert st.register_pending('t1', 5) is True
+    assert st.pending_tasks['t1'][1] == '123|notepad.exe', '二次登记把窗口签名清空了'
+
+
 def main() -> int:
     check('P1-2 设备索引传递', p1_2_device_index)
+    check('P0-4 pending 保留窗口签名', p0_4_pending_keeps_window)
+    check('P0-4 窗口签名捕获与送字前复核', p0_4_window_signature_installed)
+    check('P0-4 剪贴板不被覆盖', p0_4_clipboard_not_clobbered)
     print()
     if FAILED:
         print(f'HARDENING_FAILED ({FAILED})')

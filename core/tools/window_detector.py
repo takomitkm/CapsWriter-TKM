@@ -59,13 +59,32 @@ def _get_windows_window_info() -> dict:
             'title': title,
             'class_name': class_name,
             'process_name': process_name,
-            'app_name': app_name
+            'app_name': app_name,
+            # 可比的前台标识：同一窗口才允许送字。HWND 在窗口销毁后可能被
+            # 复用，所以配合进程名+标题一起比（见 window_signature）。
+            'window_id': int(hwnd),
         }
     except ImportError:
         # 如果没有安装依赖，返回空信息
         return {}
     except Exception:
         return {}
+
+
+def window_signature(info: dict) -> str:
+    """把窗口信息压成可比较的签名，用于"录音时窗口 == 送字时窗口"判定。
+
+    HWND 可能被系统复用，单比 id 不够；标题可能随输入变化，单比标题也不稳。
+    组合 (窗口id, 进程名) 能覆盖绝大多数切换场景，同时容忍标题变化。
+    """
+    if not info:
+        return ''
+    wid = info.get('window_id')
+    proc = str(info.get('process_name') or '').lower()
+    title = str(info.get('title') or '')[:120]
+    if wid is not None:
+        return f'{wid}|{proc}'
+    return f'{proc}|{title}'
 
 
 def _get_macos_window_info() -> dict:
