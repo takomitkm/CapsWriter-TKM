@@ -1,0 +1,48 @@
+name: macos-smoke
+
+# macOS 适配的 CI 冒烟。只验证无 GUI 权限下能确定的部分：
+#   - macOS 上相关模块能真的加载（抓 Windows 专有符号泄漏）
+#   - 映射表对齐真实 pynput Key 枚举
+#   - darwin 下默认配置是右 Command + suppress=False
+# 不验证真实按键输入：需要「辅助功能」权限，CI runner 无法非交互授予。
+#
+# 只在 macOS 相关代码变动时触发，避免 10x 计费的无谓消耗。
+
+on:
+  push:
+    paths:
+      - 'config_client.py'
+      - 'core/client/shortcut/**'
+      - 'core/client/llm/llm_get_selection.py'
+      - 'tests/macos_adapter_smoke.py'
+      - '.github/workflows/macos-smoke.yml'
+  pull_request:
+    paths:
+      - 'config_client.py'
+      - 'core/client/shortcut/**'
+      - 'core/client/llm/llm_get_selection.py'
+      - 'tests/macos_adapter_smoke.py'
+      - '.github/workflows/macos-smoke.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: macOS 适配冒烟（无需辅助功能权限）
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: 安装 pynput
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pynput
+
+      - name: 运行 macOS 冒烟
+        run: python tests/macos_adapter_smoke.py
