@@ -186,21 +186,29 @@ class AudioStreamManager:
         except (UnicodeDecodeError, AttributeError):
             return '未知设备'
 
-    def _pick_input_device(self) -> Tuple[Optional[dict], str, int]:
+    def _pick_input_device(self) -> Tuple[Optional[int], Optional[dict], str, int]:
         """
         选出可用的输入设备。
 
         Returns:
-            (device, name, channels)
+            (device_index, device, name, channels)
             - device 为 None 表示当前没有任何可用输入设备（需后台重试）
+            - device_index 是 PortAudio 的设备序号，直接传给
+              ``sd.InputStream(device=...)``；不传的话 PortAudio 会再按
+              "系统默认" 解析一次，默认端点刚失效时可能选到别的设备。
             - 优先用系统默认输入端点；默认失效时回退到任意可用输入，
               主机 API 优先级 WASAPI > DirectSound > MME
         """
-        # 1) 优先系统默认输入端点
+        # 1) 优先系统默认输入端点；记下它在设备列表里的真实索引，
+        #    这样创建流时才能把枚举到的设备传进去（device=None 会再用
+        #    一次系统默认，系统默认恰好失效时就会选到别的输入）
         try:
             device = sd.query_devices(kind='input')
+            index = sd.default.device[0] if hasattr(sd, 'default') and sd.default else -1
+            if index is None or index < 0:
+                index = device.get('index') if isinstance(device, dict) else None
             if device is not None and device.get('max_input_channels', 0) > 0:
-                return device, self._safe_name(device), min(2, device['max_input_channels'])
+                return index, device, self._safe_name(device), min(2, device['max_input_channels'])
         except (sd.PortAudioError, UnicodeDecodeError) as e:
             logger.debug(f"取默认输入设备失败: {e}")
         except Exception as e:  # 其它未知异常不能阻断流程
@@ -212,14 +220,14 @@ class AudioStreamManager:
             hostapis = sd.query_hostapis()
         except Exception as e:
             logger.debug(f"枚举音频设备失败: {e}")
-            return None, '未知设备', 1
+            return None, None, '未知设备', 1
 
         candidates = [
             (i, d) for i, d in enumerate(devices)
             if d.get('max_input_channels', 0) > 0
         ]
         if not candidates:
-            return None, '未知设备', 1
+            return None, None, '未知设备', 1
 
         rank_order = {'Windows WASAPI': 0, 'Windows DirectSound': 1, 'MME': 2}
 
@@ -232,7 +240,7 @@ class AudioStreamManager:
 
         candidates.sort(key=lambda c: _rank(c[1]))
         _i, d = candidates[0]
-        return d, self._safe_name(d), min(2, d['max_input_channels'])
+        return _i, d, self._safe_name(d), min(2, d['max_input_channels'])
 
     # ----------------------------------------------------------------
     # 启动 / 守护 / 会话检测
@@ -252,7 +260,7 @@ class AudioStreamManager:
             logger.debug("音频流已在运行，跳过启动")
             return self.state.stream
 
-        device, device_name, channels = self._pick_input_device()
+        device_index, device, device_name, channels = self._pick_input_device()
         if device is None:
             logger.error(
                 "未找到麦克风设备（可能处于 RDP 会话切换、麦克风被禁用或独占占用，"
@@ -263,17 +271,20 @@ class AudioStreamManager:
 
         self._channels = channels
         console.print(
-            f'使用默认音频设备：[italic]{device_name}，声道数：{self._channels}',
+            f'使用音频设备：[italic]{device_name}[/italic]，'
+            f'声道数：{self._channels}，索引：{device_index}',
             end='\n\n'
         )
-        logger.info(f"找到音频设备: {device_name}, 声道数: {self._channels}")
+        logger.info(
+            f"找到音频设备: {device_name}, 声道数: {self._channels}, "
+            f"索引: {device_index}")
 
         # 创建音频流
         try:
             stream = sd.InputStream(
                 samplerate=self.SAMPLE_RATE,
                 blocksize=int(self.BLOCK_DURATION * self.SAMPLE_RATE),
-                device=None,
+                device=device_index,
                 dtype="float32",
                 channels=self._channels,
                 callback=self._audio_callback,
