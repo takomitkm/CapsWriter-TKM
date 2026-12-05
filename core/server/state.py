@@ -60,28 +60,31 @@ class WorkerState:
     存储识别 Worker 进程运行时的状态：
     - sessions: 活跃识别会话，以 task_id 为键
     """
-    # 识别会话集
-    sessions: Dict[str, RecognitionSession] = field(default_factory=dict)
+    # 识别会话集：键是 (socket_id, task_id)。
+    # 只用 task_id 做键时，两个连接用同一个 UUID 就会共享同一份累积结果
+    # —— 音频混在一起、结果还可能回错客户端（P1-1）。
+    sessions: Dict[tuple, RecognitionSession] = field(default_factory=dict)
     
     # GPU 加速状态
     gpu_boosted: bool = False       # 当前是否已执行 GPU 加速
     gpu_last_active: float = 0.0    # 上次任务活跃时间，用于超时取消加速
 
     def get_session(self, task_id: str, socket_id: str = '', source: str = '') -> RecognitionSession:
-        """获取或创建识别会话"""
-        if task_id not in self.sessions:
+        """获取或创建识别会话。会话按 (socket_id, task_id) 严格隔离。"""
+        key = (socket_id, task_id)
+        if key not in self.sessions:
             result = Result(task_id=task_id, socket_id=socket_id, type=source)
-            self.sessions[task_id] = RecognitionSession(task_id=task_id, result=result)
-        return self.sessions[task_id]
+            self.sessions[key] = RecognitionSession(task_id=task_id, result=result)
+        return self.sessions[key]
     
     def cleanup_sessions(self, sockets_id: ListProxy) -> int:
         """清理已断开连接的客户端 session"""
         stale_ids = [
-            sid for sid, session in list(self.sessions.items())
+            key for key, session in list(self.sessions.items())
             if session.result.socket_id not in sockets_id
         ]
-        for sid in stale_ids:
-            self.sessions.pop(sid, None)
+        for key in stale_ids:
+            self.sessions.pop(key, None)
         if stale_ids:
             from . import logger
             logger.debug(f"清理了 {len(stale_ids)} 个已断开连接的 session")

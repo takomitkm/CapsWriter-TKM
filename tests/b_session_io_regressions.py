@@ -185,6 +185,8 @@ def audio_file_transaction_case():
         're': __import__('re'), 'shutil': types.SimpleNamespace(which=lambda x: None),
         'tempfile': __import__('tempfile'), 'time': __import__('time'),
         'wave': __import__('wave'), 'makedirs': __import__('os').makedirs,
+        'json': __import__('json'), 'os': __import__('os'),
+        'uuid': __import__('uuid'),
         'Path': Path, 'Popen': type('FakePopen', (), {}), 'PIPE': -1, 'DEVNULL': -3,
         'Optional': __import__('typing').Optional, 'Tuple': __import__('typing').Tuple,
         'Union': __import__('typing').Union, 'np': __import__('numpy'),

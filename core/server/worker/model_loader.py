@@ -5,7 +5,11 @@
 负责 ASR 引擎和标点模型的实例化，支持多种后端引擎的一致性加载。
 """
 
+import json
+import os
 import time
+from pathlib import Path
+
 from core.server.state import console
 from config_server import (
     ServerConfig as Config, 
@@ -65,11 +69,70 @@ class ModelLoader:
                            if l.strip() and not l.strip().startswith('#')]
                 self.recognizer.update_hotwords(hotwords)
 
+            report = self._build_runtime_report(caps)
+            self.runtime_info = report
+            self._write_runtime_report(report)
+            logger.info(
+                "运行时能力: requested_engine={requested_engine} "
+                "effective_engine={effective_engine} "
+                "requested_device={requested_device} "
+                "effective_device={effective_device} "
+                "language={language} "
+                "timestamp_quality={timestamp_quality}".format(**report))
             logger.info(f"全系统初始化完成，耗时: {time.time() - t1:.2f}s")
             
         except Exception as e:
             logger.error(f"Loader 加载失败: {str(e)}", exc_info=True)
             raise e
+
+    def _build_runtime_report(self, caps) -> dict:
+        """按实际生效配置与引擎能力生成能力报告（P1-4）。
+
+        不虚报：requested_* 是配置里写的，effective_* 是引擎实际使用的；
+        时间戳质量区分 none / estimated / aligned。
+        """
+        model_type = Config.model_type.lower()
+        requested_device = ''
+        if model_type == 'firedasr_onnx':
+            requested_device = str(getattr(Config, 'firedasr_onnx', None)
+                                   and Config.firedasr_onnx.onnx_provider or '')
+        elif model_type == 'crispasr_qwen3':
+            requested_device = str(getattr(Config, 'crispasr_qwen3', None)
+                                   and Config.crispasr_qwen3.gpu_backend or '')
+        engine = self.recognizer
+        effective_device = str(getattr(engine, 'effective_device', '') or 'unknown')
+        if EngineCapabilities.TIMESTAMPS in caps:
+            timestamp_quality = 'estimated'
+        else:
+            timestamp_quality = 'none'
+        if self.aligner is not None:
+            timestamp_quality = 'aligned'
+        return {
+            'requested_engine': model_type,
+            'effective_engine': str(getattr(engine, 'name', '') or type(engine).__name__),
+            'requested_device': requested_device,
+            'effective_device': effective_device,
+            'language': str(getattr(engine, 'language', '') or getattr(Config, 'language', 'auto')),
+            'timestamp_quality': timestamp_quality,
+            'punc': bool(EngineCapabilities.PUNC in caps or self.punc_model is not None),
+            'hotwords': bool(EngineCapabilities.HOTWORDS in caps),
+        }
+
+    @staticmethod
+    def _write_runtime_report(report: dict) -> None:
+        """把能力报告写到 logs/runtime.json（原子替换）。"""
+        root = Path(__file__).resolve().parents[3]
+        target = root / 'logs' / 'runtime.json'
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name('runtime.json.tmp')
+            with open(tmp, 'w', encoding='utf-8') as fh:
+                json.dump(report, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, target)
+        except OSError:
+            pass
 
     def _load_punc_model(self):
         """加载标点补足模型插件"""

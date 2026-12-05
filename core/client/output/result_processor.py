@@ -16,7 +16,7 @@ from core.client.state import console
 from core.protocol import RecognitionMessage
 
 from core.client.output.text_output import TextOutput
-from core.tools.window_detector import get_active_window_info
+from core.tools.window_detector import get_active_window_info, window_signature
 import keyboard
 from . import logger
 
@@ -42,9 +42,20 @@ def _estimate_tokens(text: str) -> int:
     return int(chinese_chars / 1.5 + other_chars / 4)
 
 
-async def _auto_enter(delay: float) -> None:
-    """延迟发送回车键"""
+async def _auto_enter(delay: float, target_signature: str = '') -> None:
+    """延迟发送回车键。
+
+    P0-4：按下前复核前台窗口。延迟窗口里用户可能已经切走，
+    这时回车会落到别的窗口（例如聊天框发出去），必须取消。
+    """
     await asyncio.sleep(delay)
+    if target_signature:
+        current = window_signature(get_active_window_info())
+        if current != target_signature:
+            logger.warning(
+                f"自动回车已取消：焦点窗口已变化 "
+                f"({target_signature!r} -> {current!r})")
+            return
     keyboard.press_and_release('enter')
     logger.debug(f"自动回车已发送 (延迟 {delay}s)")
 
@@ -317,18 +328,33 @@ class ResultProcessor:
                 log_str = "; ".join([f"{origin}->{hw}({score:.2f})" for origin, hw, score in potential_matches])
                 logger.debug(f"潜在热词: {log_str}")
 
+        # P0-4：送字前复核前台窗口。录音开始时的窗口签名与当前不一致，
+        # 说明用户已经切走；此时只预览，绝不自动上屏/回车/调 LLM。
+        pending = self.state.pending_tasks.get(message.task_id) or ()
+        target_signature = pending[1] if len(pending) > 1 else ''
+        current_info = get_active_window_info()
+        current_signature = window_signature(current_info)
+        process_name = current_info.get('process_name', '')
+        logger.debug(f"当前活动窗口: {process_name}")
+        if target_signature and current_signature != target_signature:
+            logger.warning(
+                f"焦点窗口已变化，本次不自动上屏 "
+                f"({target_signature!r} -> {current_signature!r})")
+            console.print(
+                f'    焦点已切到其他窗口，本次不自动上屏。识别结果：'
+                f'[green]{TextOutput.strip_punc(original_text)}')
+            return
+
         # 窗口兼容性检测
         paste = Config.paste
-        process_name = get_active_window_info().get('process_name', '')
-        logger.debug(f"当前活动窗口: {process_name}")
         if any(app.lower() == process_name.lower() for app in Config.paste_apps):
             paste = True
             logger.debug(f"检测到兼容性应用: {process_name}，使用粘贴模式")
 
-        # 自动回车检测
+        # 自动回车检测（把目标窗口签名带给延迟任务，按下前再复核一次）
         for app, delay in Config.enter_apps:
             if app.lower() == process_name:
-                asyncio.create_task(_auto_enter(delay))
+                asyncio.create_task(_auto_enter(delay, current_signature))
 
         # LLM 处理和输出
         llm_result = None

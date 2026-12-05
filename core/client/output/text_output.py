@@ -127,11 +127,20 @@ class TextOutput:
         
         logger.debug("已发送粘贴命令 (Ctrl+V)")
         
-        # 还原剪贴板
+        # 还原剪贴板：只在"剪贴板内容仍是我们写进去的那段"时还原。
+        # 如果用户在这 0.1s 内自己复制了新内容，覆盖式还原会把它弄丢，
+        # 所以宁可保留用户的新内容，不做还原（P0-4 剪贴板保全规则）。
         if Config.restore_clip:
             await asyncio.sleep(0.1)
-            pyclip.copy(temp)
-            logger.debug("剪贴板已恢复")
+            try:
+                current = pyclip.paste().decode('utf-8')
+            except Exception:
+                current = None
+            if current == text:
+                pyclip.copy(temp)
+                logger.debug("剪贴板已恢复")
+            else:
+                logger.debug("剪贴板内容已被用户更改，跳过还原")
     
     def _type_text(self, text: str) -> None:
         """

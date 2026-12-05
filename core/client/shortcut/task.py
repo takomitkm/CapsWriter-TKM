@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Optional
 
 from . import logger
 from ..deadline import MIC_TERMINAL_DEADLINE, await_terminal
+from core.tools.window_detector import get_active_window_info, window_signature
 from core.tools.my_status import Status
  
 if TYPE_CHECKING:
@@ -83,6 +84,9 @@ class ShortcutTask:
         self.recording_start_time = time.time()
         self.is_recording = True
         self._generation += 1
+        # 记录录音开始时的前台窗口签名：送字前要复核，防止识别期间用户
+        # 切到别的窗口，把 A 窗口的话打进 B 窗口。
+        self.target_window = window_signature(get_active_window_info())
 
         # 注册终态所有权：task_id 由 recorder 在启动时生成，这里先登记代次，
         # recorder.launch 后通过 state.register_pending 绑定实际 task_id
@@ -107,7 +111,8 @@ class ShortcutTask:
         task_id = getattr(recorder, 'task_id', None) or str(uuid.uuid1())
         recorder.task_id = task_id
         recorder.generation = self._generation
-        self.state.register_pending(task_id, self._generation)
+        self.state.register_pending(task_id, self._generation,
+                                    getattr(self, 'target_window', '') or '')
         self.task = asyncio.run_coroutine_threadsafe(
             recorder.record_and_send(),
             self.app.loop,

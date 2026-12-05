@@ -77,7 +77,9 @@ class SocketManager:
             Config.addr,
             Config.port,
             subprotocols=["binary"],
-            max_size=None,
+            # v1 单帧上限：6 MiB base64 + JSON 包装余量（P1-1 输入上限）。
+            # 上层 ws_recv.validate_v1_message 还会再做严格校验。
+            max_size=8 * 1024 * 1024,
             logger=_websocket_protocol_logger,
         ) as server:
             self._server = server  # 保存 server 引用，用于外部关闭

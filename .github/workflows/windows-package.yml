@@ -167,10 +167,63 @@ jobs:
               Write-Host ("OK zip: {0} - {1} entries, {2:N1} MB" -f $zip.Name, $entryCount, $sizeMb)
           }
 
+      - name: 冒烟断言：解压到干净目录并校验清单（P2）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sevenZip = $env:SEVEN_ZIP
+          $zips = @(Get-ChildItem -Path 'release' -Filter '*.zip' -File)
+          $manifestPath = 'release/manifest.json'
+          if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+              Write-Host '::error::release/manifest.json 不存在'
+              exit 1
+          }
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          $stageRoot = Join-Path $env:RUNNER_TEMP ('pkg-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $stageRoot | Out-Null
+
+          foreach ($zip in $zips) {
+              $entry = $manifest | Where-Object { $_.file -eq $zip.Name }
+              if (-not $entry) {
+                  Write-Host "::error::manifest.json 缺少 $($zip.Name)"
+                  exit 1
+              }
+              $shaFile = Join-Path 'release' ($zip.Name + '.sha256')
+              if (-not (Test-Path -LiteralPath $shaFile)) {
+                  Write-Host "::error::缺少 SHA256 文件: $shaFile"
+                  exit 1
+              }
+              $expected = (Get-Content -LiteralPath $shaFile -Raw).Split(' ')[0].Trim().ToLower()
+              $actual = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLower()
+              if ($expected -ne $actual) {
+                  Write-Host "::error::SHA256 不匹配: $($zip.Name)"
+                  exit 1
+              }
+              $dest = Join-Path $stageRoot ([IO.Path]::GetFileNameWithoutExtension($zip.Name))
+              & $sevenZip x $zip.FullName "-o$dest" -y | Out-Null
+              if ($LASTEXITCODE -ne 0) {
+                  Write-Host "::error::解压失败: $($zip.Name)"
+                  exit 1
+              }
+              # 解压目录结构：ZIP 内顶层是 CapsWriter-Offline/
+              $root = Get-ChildItem -Directory $dest | Select-Object -First 1
+              if (-not $root) { Write-Host '::error::解压后没有目录'; exit 1 }
+              foreach ($name in @('start_server.exe', 'start_client.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'readme.md', 'docs', 'core')) {
+                  if (-not (Test-Path -LiteralPath (Join-Path $root.FullName $name))) {
+                      Write-Host "::error::解压缺少 $name（$($zip.Name)）"
+                      exit 1
+                  }
+              }
+              Write-Host ("OK 解压: {0} -> {1}" -f $zip.Name, $root.Name)
+          }
+
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
           name: capswriter-windows-package-smoke
-          path: release/*.zip
+          path: |
+            release/*.zip
+            release/*.sha256
+            release/manifest.json
           if-no-files-found: error
           retention-days: 7

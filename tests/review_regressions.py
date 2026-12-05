@@ -38,14 +38,14 @@ def queue_case(source):
     result = schema.Result(task_id='task', socket_id='socket', type='mic')
     result.tokens = ['first']
     result.timestamps = [1.0]
-    state = types.SimpleNamespace(sessions={'task': object()}, get_session=lambda *args: types.SimpleNamespace(result=result))
+    state = types.SimpleNamespace(sessions={('socket', 'task'): object()}, get_session=lambda *args: types.SimpleNamespace(result=result))
     def fail(task):
         raise ValueError('failed segment')
     q = multiprocessing.Queue()
     obj = types.SimpleNamespace(pipeline=types.SimpleNamespace(process=fail), state=state, queue_out=q)
     obj._failed_tasks = {}
     obj.sockets_id = ['socket']
-    obj.is_failed_task = lambda tid: False  # 新 handler 的终结检查：原始用例未失败
+    obj.is_failed_task = lambda sid, tid: False  # 新 handler 的终结检查（按 socket+task）
     task = types.SimpleNamespace(task_id='task', socket_id='socket', type='mic', time_start=1.0, time_submit=2.0, is_final=False)
     entered, release = threading.Event(), threading.Event()
     original = multiprocessing.queues._ForkingPickler.dumps
@@ -83,7 +83,7 @@ def finalize_case(source, mid_fail=False):
     result = schema.Result(task_id='task', socket_id='socket', type='mic')
     result.tokens = ['first']
     state = types.SimpleNamespace(
-        sessions={'task': object()},
+        sessions={('socket', 'task'): object()},
         get_session=lambda *args: types.SimpleNamespace(result=result),
     )
     q = multiprocessing.Queue()
@@ -91,12 +91,13 @@ def finalize_case(source, mid_fail=False):
     obj._failed_tasks = {}
     obj.sockets_id = ['socket']
 
-    def is_failed_task(tid):
-        sid = obj._failed_tasks.get(tid)
-        if sid is None:
+    def is_failed_task(sid, tid):
+        key = (sid, tid)
+        sock = obj._failed_tasks.get(key)
+        if sock is None:
             return False
-        if sid not in obj.sockets_id:
-            obj._failed_tasks.pop(tid, None)
+        if sock not in obj.sockets_id:
+            obj._failed_tasks.pop(key, None)
             return False
         return True
     obj.is_failed_task = is_failed_task
@@ -139,7 +140,7 @@ def three_segment_case(source):
     """
     result = schema.Result(task_id='task', socket_id='socket', type='mic')
     state = types.SimpleNamespace(
-        sessions={'task': object()},
+        sessions={('socket', 'task'): object()},
         get_session=lambda *args: types.SimpleNamespace(result=result),
     )
     q = multiprocessing.Queue()
@@ -147,12 +148,13 @@ def three_segment_case(source):
     obj._failed_tasks = {}
     obj.sockets_id = ['socket']
 
-    def is_failed_task(tid):
-        sid = obj._failed_tasks.get(tid)
-        if sid is None:
+    def is_failed_task(sid, tid):
+        key = (sid, tid)
+        sock = obj._failed_tasks.get(key)
+        if sock is None:
             return False
-        if sid not in obj.sockets_id:
-            obj._failed_tasks.pop(tid, None)
+        if sock not in obj.sockets_id:
+            obj._failed_tasks.pop(key, None)
             return False
         return True
     obj.is_failed_task = is_failed_task
@@ -201,7 +203,7 @@ def late_case(source):
     result = schema.Result(task_id='task', socket_id='socket', type='mic')
     result.tokens = ['first']
     state = types.SimpleNamespace(
-        sessions={'task': object()},
+        sessions={('socket', 'task'): object()},
         get_session=lambda *args: types.SimpleNamespace(result=result),
     )
     q = multiprocessing.Queue()
@@ -212,7 +214,7 @@ def late_case(source):
                                 state=state, queue_out=q)
     obj._failed_tasks = {}
     obj.sockets_id = ['socket']
-    obj.is_failed_task = lambda tid: False
+    obj.is_failed_task = lambda sid, tid: False
     handler_method(source)(obj, types.SimpleNamespace(
         task_id='task', socket_id='socket', type='mic',
         time_start=1.0, time_submit=2.0, is_final=True))
@@ -232,7 +234,7 @@ def engine_error_case(source):
     from core.server.engines.base import EngineTaskError
     result = schema.Result(task_id='task', socket_id='socket', type='mic')
     state = types.SimpleNamespace(
-        sessions={'task': object()},
+        sessions={('socket', 'task'): object()},
         get_session=lambda *args: types.SimpleNamespace(result=result),
     )
     q = multiprocessing.Queue()
@@ -242,7 +244,7 @@ def engine_error_case(source):
         state=state, queue_out=q)
     obj._failed_tasks = {}
     obj.sockets_id = ['socket']
-    obj.is_failed_task = lambda tid: False
+    obj.is_failed_task = lambda sid, tid: False
     handler_method(source)(obj, types.SimpleNamespace(
         task_id='task', socket_id='socket', type='mic',
         time_start=1.0, time_submit=2.0, is_final=False))
@@ -309,6 +311,7 @@ def client_contract_cases():
 
     win = types.ModuleType('core.tools.window_detector')
     win.get_active_window_info = lambda: {}
+    win.window_signature = lambda info: ''
     sys.modules['core.tools.window_detector'] = win
 
     kbd = types.ModuleType('keyboard')
@@ -386,7 +389,7 @@ def client_contract_cases():
         app_state = types.SimpleNamespace(
             pop_audio_file=lambda tid: popped.append(tid) or None,
             set_output_text=lambda t: None,
-            pending_tasks={'t1': (0, 'win-A')},
+            pending_tasks={'t1': (0, '')},
             consume_final=consume_final,
             last_recognition_text=None, websocket=None, recording=False)
         app = types.SimpleNamespace(state=app_state, ws=None, hotword=HotwordSpy(),

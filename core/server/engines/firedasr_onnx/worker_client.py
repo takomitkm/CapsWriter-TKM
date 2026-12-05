@@ -31,6 +31,7 @@ class FireRedWorkerClient:
     def __init__(self, config):
         self.cfg = config
         self._proc = None
+        self._owner = None   # P1-3: Job Object 句柄
         self._q = None
         self._lines = None
         self._lock = threading.Lock()
@@ -106,6 +107,16 @@ class FireRedWorkerClient:
             stderr=log, cwd=str(WORKER_PY.parent), env=self._env(),
             text=True, encoding="utf-8", errors="replace", bufsize=1,
             creationflags=flags)
+        # P1-3：放进 Job Object，父进程崩溃时由内核回收，不依赖收尾代码。
+        try:
+            from core.tools.proc_owner import ProcessOwner
+            self._owner = ProcessOwner(self._proc.pid)
+            if not self._owner.attach(self._proc):
+                self._owner.close()
+                self._owner = None
+        except Exception as exc:
+            logger.warning(f"FireRed worker Job Object 绑定失败: {exc}")
+            self._owner = None
         try:
             self._pid_path.write_text(str(self._proc.pid), encoding="utf-8")
         except Exception:
@@ -239,6 +250,13 @@ class FireRedWorkerClient:
                             proc.kill()
             except Exception:
                 pass
+        # P1-3：关 job 句柄，内核回收 worker 及其子进程
+        if getattr(self, '_owner', None) is not None:
+            try:
+                self._owner.close()
+            except Exception:
+                pass
+            self._owner = None
         if log is not None:
             try:
                 log.close()

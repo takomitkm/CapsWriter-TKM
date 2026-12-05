@@ -1,170 +1,182 @@
-# CapsWriter-Offline
+# CapsWriter-TKM
 
-> **本仓库是 [HaujetZhao/CapsWriter-Offline](https://github.com/HaujetZhao/CapsWriter-Offline) 的 fork。**
-> 本仓库整体以 AGPL-3.0 许可（全文见 [LICENSE](LICENSE)），上游的 MIT 版权与许可声明原样保留
-> （见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)）。这里只做增量：新增 `firedasr_onnx`、
-> `crispasr_qwen3` 两路引擎和它们的文档、许可声明。没有向上游提 PR，跟上游走 merge。
-> 详见 [docs/引擎扩展-FireRed与CrispASR.md](docs/引擎扩展-FireRed与CrispASR.md)。
+> **[HaujetZhao/CapsWriter-Offline](https://github.com/HaujetZhao/CapsWriter-Offline) 的 fork。**
+>
+> 上游支持什么、怎么装、为什么好用——都去看上游。本 README 只记录
+> **这个 fork 与上游的差异**。上游靠手动 merge 跟上，不设自动同步。
 
-![demo](assets/demo.png)
+分叉自上游 `2b6bbd2`（2026-11 前后）。上游整体 MIT；本 fork 新增代码以
+AGPL-3.0 发布，上游代码的 MIT 声明保留在
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
-> **按住 CapsLock 说话，松开就上屏。就这么简单。**
+---
 
-**CapsWriter-Offline** 是一个专为 Windows 打造的**完全离线**语音输入工具。
+## 一、新增：两路识别引擎
 
-## ✨ 核心特性
+上游四路（Paraformer / SenseVoice / Fun-ASR-Nano / Qwen3-ASR）照旧，
+本 fork 加了两路，用同一个 `ServerConfig.model_type` 切换，客户端、角色、
+文件转录都不变。两路**都不支持服务端热词**（`hot-server.txt`），客户端的
+`hot.txt` / `hot-rule.txt` 照常。
 
--   **语音输入**：按住 `CapsLock键` 或 `鼠标侧键X2` 说话，松开即输入，超低延迟，默认去除末尾逗句号。支持对讲机模式和单击录音模式。
--   **文件转录**：音视频文件往客户端 exe 一丢，字幕 (`.srt`)、文本 (`.txt`)、时间戳 (`.json`) 统统都有。
--   **数字 ITN**：自动将「十五六个」转为「15~16个」，支持各种复杂数字格式。
--   **热词替换**：在 `hot.txt` 记下偏僻词，通过音素模糊匹配，相似度大于阈值则强制替换。
--   **正则替换**：在 `hot-rule.txt` 用正则或简单等号规则，精准强制替换。
--   **LLM 角色**：预置了润色、小助理等角色，当识别结果的开头匹配任一角色名字时，将交由该角色处理。
--   **托盘菜单**：右键托盘图标即可添加热词、复制结果、清除LLM记忆。
--   **C/S 架构**：服务端与客户端分离，虽然 Win7 老电脑跑不了服务端模型，但最少能用客户端输入。
--   **日记归档**：按日期保存你的每一句语音及其识别结果。
--   **录音保存**：所有语音均保存为本地音频文件，隐私安全，永不丢失。
+| 引擎 | `model_type` | 格式 | 显卡 | 实测 RTF（RTX 4060 Laptop） |
+|---|---|---|---|---|
+| FireRedASR2-AED | `firedasr_onnx` | ONNX（f32 编码器 + int8 解码器） | CUDA | 0.235 |
+| Qwen3-ASR-1.7B | `crispasr_qwen3` | GGUF q8_0，常驻 HTTP 服务 | CUDA | 0.178~0.189 |
 
-**CapsWriter-Offline** 的精髓在于：**完全离线**（不受网络限制）、**响应极快**、**高准确率** 且 **高度自定义**。我追求的是一种「如臂使指」的流畅感，让它成为一个专属的一体化输入利器。无需安装，一个U盘就能带走，随插随用，保密电脑也能用。
+- `firedasr_onnx` 的推理链（FireRedVAD → AED 贪心 → FireRedPunc）取自
+  [takomitkm/High-Accuracy-Offline-ASR](https://github.com/takomitkm/High-Accuracy-Offline-ASR)
+  的 `gpu` 分支，随仓库放在 `core/server/engines/firedasr_onnx/chain/`。
+- `crispasr_qwen3` 走 [CrispStrobe/CrispASR](https://github.com/CrispStrobe/CrispASR)
+  常驻服务，HTTP 端点优先 `/v1/audio/transcriptions`，缺失时回退 `/inference`。
+- 两路的模型与二进制**都不入库**，外部必需文件合计 ≈7.39 GB。
+- **必须用 `python start_server.py` 从源码启动**——打包 exe 不含这两路代码。
 
-以下为支持的模型：
-
-| 引擎名 | 准确性 | 速度 | 格式 | 显卡加速 |
-|------|-------|------|------|---------|
-| Paraformer | ★★★☆☆ | ★★★★★ | ONNX | ❌ |
-| SenseVoice-Small | ★★★☆☆ | ★★★★★ | ONNX | ✅ |
-| Fun-ASR-Nano | ★★★★☆ | ★★★★☆ | ONNX + GGUF | ✅ |
-| Qwen3-ASR | ★★★★★ | ★★★☆☆ | ONNX + GGUF | ✅ |
-
-
-性能参考（20s 音频转录延迟）：
-
-| 模型 | CPU U9-285H | GPU RTX5050 |
-|------|------------|------------|
-| Paraformer | 0.6s | - |
-| SenseVoice-Small | 0.6s | 0.15s |
-| Fun-ASR-Nano | 2.0s | 0.5s |
-| Qwen3-ASR-1.7B | 4.0s | 1.0s |
-
-## 本 fork 新增的引擎
-
-上面四路是上游原有的。下面两路是本 fork 加的，用同样的 `ServerConfig.model_type` 切换，
-客户端、角色、文件转录等都照旧；两路都不支持服务端热词注入（`hot-server.txt`），
-客户端的 `hot.txt` / `hot-rule.txt` 替换照常生效。
-
-| 引擎名 | `model_type` | 格式 | 显卡加速 | 实测 RTF（RTX 4060 Laptop） |
-|------|-------|------|---------|---------|
-| FireRedASR2-AED 纯 ONNX | `firedasr_onnx` | ONNX（f32 编码器 + int8 解码器） | ✅ CUDA | 0.235 |
-| Qwen3-ASR-1.7B（CrispASR） | `crispasr_qwen3` | GGUF q8_0，常驻 HTTP 服务 | ✅ CUDA | 0.178~0.189 |
-
-`firedasr_onnx` 的推理链（FireRedVAD → AED 贪心 → FireRedPunc）代码取自
-[takomitkm/High-Accuracy-Offline-ASR](https://github.com/takomitkm/High-Accuracy-Offline-ASR)
-的 `gpu` 分支，随仓库放在 `core/server/engines/firedasr_onnx/chain/`；
-`crispasr_qwen3` 的推理走 [CrispStrobe/CrispASR](https://github.com/CrispStrobe/CrispASR)。
-两路的模型与二进制都不入库，运行时必需的外部文件合计 7,390,806,133 B（≈7.39 GB）。
-
-用这两路有两条硬要求：**必须 `python start_server.py` 从源码启动**（打包 exe 里没有这两路代码），
-以及按文档把模型补齐。完整步骤、环境变量、实测数字与排查见
+部署步骤、环境变量、实测数字、排查全部见
 [docs/引擎扩展-FireRed与CrispASR.md](docs/引擎扩展-FireRed与CrispASR.md)。
 
-本 fork 不配自动同步上游，跟上上游是手动 merge（命令与冲突约定在同一份文档的 §6）；
-合并后跑仓库根目录的 `python check_fork_engines.py`，它只做接线校验、不加载模型，
-能第一时间发现上游改动打断了这两路。
+**每次 merge 上游后跑一次**：
 
-详细功能说明请参考 [`docs/`](docs/) 目录：
-- [环境依赖安装说明](docs/环境依赖安装说明.md) — VC++ 运行库、FFmpeg 安装
-- [热词功能如何使用](docs/热词功能如何使用.md) — 热词替换、规则替换、自定义短语
-- [角色功能如何使用](docs/角色功能如何使用.md) — LLM 角色配置、输出模式、创建新角色
-- [识别语言如何配置](docs/识别语言如何配置.md) — 各引擎语言支持范围与配置方法
-- [文件转录功能如何使用](docs/文件转录功能如何使用.md) — 拖拽转字幕、时间戳对齐
-- [显卡加速的若干问题](docs/显卡加速的若干问题.md) — DirectML、Vulkan 加速配置
-- [模型下载的若干问题](docs/模型下载的若干问题.md) — 引擎选择、模型下载、目录结构
-- [引擎扩展-FireRed与CrispASR](docs/引擎扩展-FireRed与CrispASR.md) — 本 fork 新增两路引擎的部署与排查
-- [常见问题](docs/常见问题.md) — FAQ
-- [更新日志](docs/CHANGELOG.md) 
+```bash
+python check_fork_engines.py
+```
 
+只做接线校验、不加载模型，第一时间发现上游改动打断了这两路。
 
-## 💻 平台支持
+---
 
-目前**仅能保证在 Windows 10/11 (64位) 下完美运行**。
+## 二、新增：可靠性审查（PR #1–#15）
 
-- **Linux**：暂无环境进行测试和打包，无法保证兼容性。
-- **MacOS**：由于底层的 `keyboard` 库已放弃支持 MacOS，且系统限制极多，暂时无法支持。
+上游没有对应改动。全部在客户端与服务端热路径上，八套回归测试在 CI 里跑
+（`unbound-check.yml`）。按批列出；后面那张表是真机实跑抓出来的真 bug。
 
-[LazyTyper](https://lazytyper.com/) 和 [闪电说](https://shandianshuo.cn/) 也是很优秀的作品，都有离线引擎，都支持 Windows Linux 与 MacOS，并都有漂亮的图形化页面，推荐使用。
+### 数据保护（原 P0-1 / P0-3）
 
-CapsWriter 的特别之处在于追求：
+- 识别协议加 `status` / `code`：**空结果、引擎错误、`no_input`/`no_speech`/
+  `no_text`/`cancelled` 都不许打字、回车、调 LLM、生成日记**
+- 首个不可恢复错误后该任务锁定，迟到片段一律丢弃
+- 文件转录输出改为**唯一子目录内原子发布**，不再原地半写文件
 
-- 无感输入
-- 完全离线，不受网络约束
-- 低延迟，尽量做到硬件极限的最快速度
-- 高度自定义的热词系统
+### 会话与 IO（原 B / P0-2 / P0-4）
 
+- 录音过阈值后块拼接 + 抗混叠下采样，替代原来的 `data[::3]`
+- `TaskBuffer.pop` 改成最老 session 优先，消除饿死
+- `pending_tasks` + `tombstone` 实现 **at-most-once 终态交付**：迟到、
+  重复、串窗的一律不交付
+- 只有端口状态信号才有静音上报，不再把普通静音误判成设备失效
 
-## 🎬 快速开始
+### 引擎生命周期（原 C / P1-3 / P1-4）
 
-1.  **准备环境**：确保安装了 [VC++ 运行库](https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist)。若要使用文件转录功能，还需安装 [ffmpeg](https://ffmpeg.org/download.html) 并确保其在系统 PATH 中。
-2.  **下载解压**：下载 [Latest Release](https://github.com/HaujetZhao/CapsWriter-Offline/releases/latest) 里的软件本体，再到 [Models Release](https://github.com/HaujetZhao/CapsWriter-Offline/releases/tag/models) 下载模型压缩包，将模型解压，放入 `models` 文件夹中对应模型的文件夹里。
-3.  **启动服务**：双击 `start_server.exe`，**它会自动最小化到托盘菜单**。
-4.  **启动听写**：双击 `start_client.exe`，**它会自动最小化到托盘菜单**。
-5.  **开始录音**：按住 `CapsLock键` 或 `鼠标侧键X2` 就可以说话了！
+- `check_model` 按 `FireRedOnnxArgs` 生效配置判缺件，而不是硬编码路径
+- worker reader 用局部变量绑定当前代次进程，restart 后不再读到旧值
+- `/health` 必须 `status=ok` + 非空 backend 才算就绪，"能解 JSON 就行"作废
 
+### 会话 deadline / 取消 / 断线（B2）
 
-## ⚙️ 个性化配置
+- 全部预算走**单调钟**（`time.monotonic()`），校时 / NTP 回拨不放大预算
+- 分层：连接 5 s、单帧上传 3 s、松手→终态 30 s、解码停滞 15 s、回执停滞 60 s
+- 取消 / 超时 / 断线**立即**撤销所有权，"等迟到结果再丢"这条路径没有了
+- 一次发送失败即终结整个尝试，不续发、不接旧段
 
-所有的设置都在根目录的 `config_server.py` 和 `config_client.py` 里，可直接编辑。
+### CrispASR HTTP 客户端（C2）
 
+- 端点迁移（见上文引擎表）
+- **不自动重发 POST**：超时 / 响应中断一律当"结果不明"，永不自动重发
+  同一请求——服务端可能已经算过这笔算力
+- 显式重试只覆盖"建连未发出"和 503，1 / 2 / 4 s 退避，最多 3 次
 
-## 🛠️ 常见问题
+### Android 输入法（D1 / D2 / E）
 
+```
+手机                          电脑
+┌──────────────┐            ┌─────────────────────┐
+│ 按住说话      │            │ 6017 WSS            │
+│ AudioRecord  │──f32le────→│ FireRed 引擎(3.3GB) │
+│ 分块上传      │            │ 识别                │
+│ commitText   │←──final────│                     │
+└──────────────┘            └─────────────────────┘
+```
 
-**Q: 为什么按了没反应？**  
-A: 请确认 `start_client.exe` 的黑窗口还在运行。若想在管理员权限运行的程序中输入，也需以管理员权限运行客户端。
+一个 `backend` flavor 维度，两套代码：
 
-**Q: 为什么识别结果没字？**  
-A: 到 `年/月/assets` 文件夹中检查录音文件，看是不是没有录到音；听听录音效果，是不是麦克风太差，建议使用桌面 USB 麦克风；检查麦克风权限。
+| flavor | 模型 | 依赖 | 权限 |
+|---|---|---|---|
+| `lan` | 电脑上（手机只录音 + 上传） | 同网段 + 配对 token + 证书指纹 | INTERNET + RECORD_AUDIO |
+| `offline` | 手机上（SenseVoice int8，228 MB） | 无 | 仅 RECORD_AUDIO |
 
-**Q: 想要隐藏黑窗口？**  
-A: 点击托盘菜单即可隐藏黑窗口。
+- `capswriter-asr.v2` 子协议：握手即认证、seq 严格递增、单连接单任务、
+  终态 at-most-once、结果硬上限；服务端与客户端各一套实现
+- 自带最小 RFC 6455（`WebSocketCodec` / `WsHandshake`），零第三方依赖
+- 证书指纹固定（SHA-256），不依赖系统 CA，也因此不校验主机名
+- 录音栈只有一套：采样率回退 → 8 阶低通重采样 → 质量分类 → 30 s 上限
+- 提交契约 `CommitGuard`：代次 / 密码框 / `IME_FLAG_NO_PERSONALIZED_LEARNING`，
+  一次提交，失败不重试，会话失效即丢弃迟到结果
+- 模型安装器：SAF 导入 → RSA 验签清单 → 逐文件 SHA256 → staging →
+  原子切换当前版本，损坏自动回滚上一版
 
-**Q: 如何开机启动？**  
-A: `Win+R` 输入 `shell:startup` 打开启动文件夹，将服务端、客户端的快捷方式放进去即可。
+D2 与 E 各自重写过同一个 `VoiceImeService`，合并时做的是**真正的双后端合并**
+（录音单栈 + 识别二选一），不是二选一覆盖。
 
-更多问题请参阅 [docs/常见问题.md](docs/常见问题.md)。
+### 真机实测抓到的真 bug
 
+| 症状 | 根因 |
+|---|---|
+| v2 端点从未接进服务端 | 测试直接实例化端点所以全绿，真实服务端不监听 `v2_port` |
+| `config_local.yaml` 写 `v2_enabled` 无效 | 那 9 个字段是裸类属性，没走 `_local_scalar` |
+| v2 任务全被丢弃 | 未注册进跨进程 `sockets_id`，被当断连客户端 |
+| IME 面板不显示 | 默认 `onEvaluateInputViewShown()` 遵守了硬件键盘判定 |
+| **一帧音频都采不到** | `stop()` 先 `release()` 后 `join()`，打断了阻塞中的 `read()` |
 
-## 🚀 我的其他优质项目推荐
+---
 
-| 项目名称 | 说明 | 体验地址 |
-| :--- | :--- | :--- |
-| [**IME_Indicator**](https://github.com/HaujetZhao/IME_Indicator) | Windows 输入法中英状态指示器 | [下载即用](https://github.com/HaujetZhao/IME_Indicator/releases/latest/download/IME-Indicator.exe) |
-| [**Rust-Tray**](https://github.com/HaujetZhao/Rust-Tray) | 将控制台最小化到托盘图标的工具 | [下载即用](https://github.com/HaujetZhao/Rust-Tray/releases/latest/download/Tray.exe) |
-| [**Gallery-Viewer**](https://github.com/HaujetZhao/Gallery-Viewer-HTML) | 网页端图库查看器，纯 HTML 实现 | [点击即用](https://haujetzhao.github.io/Gallery-Viewer-HTML/) |
-| [**全景图片查看器**](https://github.com/HaujetZhao/Panorama-Viewer-HTML) | 单个网页实现全景照片、视频查看 | [点击即用](https://haujetzhao.github.io/Panorama-Viewer-HTML/) |
-| [**图标生成器**](https://github.com/HaujetZhao/Font-Awesome-Icon-Generator-HTML) | 使用 Font-Awesome 生成网站 Icon | [点击即用](https://haujetzhao.github.io/Font-Awesome-Icon-Generator-HTML/) |
-| [**五笔编码反查**](https://github.com/HaujetZhao/wubi86-revert-query) | 86 五笔编码在线反查 | [点击即用](https://haujetzhao.github.io/wubi86-revert-query/) |
-| [**快捷键映射图**](https://github.com/HaujetZhao/ShortcutMapper_Chinese) | 可视化、交互式的快捷键映射图 (中文版) | [点击即用](https://haujetzhao.github.io/ShortcutMapper_Chinese/) |
+## 三、新增：CI（5 个 workflow，全部 fork 自加）
 
+| workflow | runner | 干什么 |
+|---|---|---|
+| `unbound-check.yml` | ubuntu | Pyright 未绑定变量 + 八套回归 |
+| `android.yml` | ubuntu | 两 flavor 各 137 个 JVM 单测 + `assembleDebug` |
+| `windows-package.yml` | windows | PyInstaller 打包 + dist 树 / ZIP 冒烟断言 |
+| `macos-smoke.yml` | macos-latest | macOS 适配冒烟（路径过滤，10x 计费受限触发） |
+| `release.yml` | windows | 手动触发的发布构建 |
 
-## 📄 许可
+`windows-package.yml` 在 CI 实测：`internal/` 326.7 MB、ZIP 6125 条目。
+路径过滤做过 A/B 验证：改 `readme.md` 不触发，改 macOS 相关文件才触发。
 
-本仓库整体以 [GNU AGPL-3.0](LICENSE) 分发。来自上游的代码保留其原始 MIT 版权与许可声明，
-见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)；`firedasr_onnx` 引擎涉及的第三方组件
-见 `core/server/engines/firedasr_onnx/chain/THIRD_PARTY_NOTICES.md`。
+---
 
-## ❤️ 致谢
+## 四、上游同步
 
-本项目基于以下优秀的开源项目：
+**手动 merge，不设自动同步。** 命令与冲突约定见
+[docs/引擎扩展-FireRed与CrispASR.md](docs/引擎扩展-FireRed与CrispASR.md) §6。
 
--   [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx)
--   [FunASR](https://github.com/alibaba-damo-academy/FunASR)
+merge 后依次跑：
 
-感谢 Google Antigravity、Anthropic Claude、GLM、DeepSeek，如果不是这些编程助手，许多功能（例如基于音素的热词检索算法）我是无力实现的。
+```bash
+python check_fork_engines.py          # 两路引擎接线
+for t in tests/*_regressions.py; do python $t; done
+```
 
-特别感谢那些慷慨解囊的捐助者，你们的捐助让我用在了购买这些优质的 AI 编程助手服务，并最终将这些成果反馈到了软件的更新里。
+---
 
+## 五、本 fork 特有文件
 
-如果觉得好用，欢迎点个 Star 或者打赏支持：
+```
+config_local.yaml                  本地配置（不入库：v2_* / FireRed 路径）
+check_fork_engines.py              上游 merge 后的接线校验
+tests/*_regressions.py             八套定向回归
+.github/workflows/*.yml            五个 CI workflow
+android/                           双后端 IME
+docs/引擎扩展-FireRed与CrispASR.md 新增引擎 + 上游同步的权威文档
+```
 
+---
 
-![sponsor](assets/sponsor.jpg)	
+## 许可
+
+- 上游代码：MIT（见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)）
+- 本 fork 新增：**AGPL-3.0**（含本 fork 的 Python 改动、Android 工程、
+  全部 CI workflow 与测试）
+- `firedasr_onnx` 引擎涉及的第三方组件：见
+  `core/server/engines/firedasr_onnx/chain/THIRD_PARTY_NOTICES.md`
+
+原版的安装、快速开始、常见问题、平台支持、功能介绍请直接看
+[上游 README](https://github.com/HaujetZhao/CapsWriter-Offline)。

@@ -212,24 +212,13 @@ for file in my_files:
 
 # 为 models 文件夹建立链接，免去复制大文件
 from platform import system
-from subprocess import run
+from shutil import copytree
 
-if system() == 'Windows':
-    link_folders = ['assets', 'core', 'LLM', 'docs', 'log']
-    for folder in link_folders:
-        if not exists(folder):
-            continue
-        dest_folder = join(dest_root, folder)
-        if exists(dest_folder):
-            if os.path.islink(dest_folder) or os.path.isdir(dest_folder):
-                try:
-                    rmtree(dest_folder)
-                except:
-                    # 如果是 junction，rmtree 可能会失败，尝试调用 rmdir
-                    run(['rmdir', '/s', '/q', dest_folder], shell=True)
-        # 使用管理员权限运行的命令提示符来创建目录连接符
-        cmd = ['mklink', '/j', dest_folder, folder]
-        try:
-            run(cmd, shell=True, check=True)
-        except:
-            print(f'警告：无法创建目录连接符 {dest_folder}，请手动创建或复制文件夹')
+# P2：复制运行时目录，不用目录连接符（ZIP 不能依赖构建机路径）
+for folder in ['assets', 'core', 'LLM', 'docs', 'log']:
+    if not exists(folder):
+        continue
+    dest_folder = join(dest_root, folder)
+    if exists(dest_folder):
+        rmtree(dest_folder)
+    copytree(folder, dest_folder, dirs_exist_ok=True)

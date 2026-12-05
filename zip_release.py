@@ -9,6 +9,8 @@
 3. 智能排除模型文件（.onnx, .dll, .json 等），但保留说明文档
 """
 
+import hashlib
+import json
 import os
 import sys
 import subprocess
@@ -202,6 +204,46 @@ def package_with_7zip(source_dir, output_zip, file_list_file):
                 break
 
 
+REQUIRED_NOTICES = ('LICENSE', 'THIRD-PARTY-NOTICES.md')
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, 'rb') as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_release_manifest(zip_path: Path, source_dir: Path, file_count: int) -> dict:
+    """为发布 ZIP 写 SHA256 与物料清单（P2：来源/哈希可查）。"""
+    digest = _sha256_file(zip_path)
+    sha_file = zip_path.with_suffix(zip_path.suffix + '.sha256')
+    sha_file.write_text(f'{digest}  {zip_path.name}' + chr(10), encoding='utf-8')
+
+    missing = [name for name in REQUIRED_NOTICES if not (source_dir / name).is_file()]
+    entry = {
+        'file': zip_path.name,
+        'size_bytes': zip_path.stat().st_size,
+        'sha256': digest,
+        'file_count': file_count,
+        'required_notices_present': not missing,
+        'missing_notices': missing,
+        'source': 'PyInstaller dist + build.spec my_files（源码与依赖声明见仓库）',
+    }
+    manifest_path = zip_path.parent / 'manifest.json'
+    entries = []
+    if manifest_path.is_file():
+        try:
+            entries = json.loads(manifest_path.read_text(encoding='utf-8'))
+        except Exception:
+            entries = []
+    entries = [e for e in entries if e.get('file') != entry['file']]
+    entries.append(entry)
+    manifest_path.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding='utf-8')
+    return entry
+
+
 def main():
     """主函数"""
     dist_dir = Path('dist')
@@ -280,6 +322,11 @@ def main():
                 list_file
             )
 
+            entry = write_release_manifest(pkg['output'], pkg['source'], len(files))
+            if entry['missing_notices']:
+                print(f"警告: 发布包缺少声明文件: {entry['missing_notices']}")
+            else:
+                print(f"清单: {pkg['output'].name} sha256={entry['sha256'][:16]}…")
             success_count += 1
 
             # 删除临时文件列表
