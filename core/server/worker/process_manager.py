@@ -28,6 +28,7 @@ class ProcessManager:
     """
     def __init__(self, app: CapsWriterServer):
         self._process = None
+        self._owner = None   # P1-3: Job Object 句柄（Windows kill-on-close）
         self.app = app
         self.is_alive = False
 
@@ -63,7 +64,20 @@ class ProcessManager:
             daemon=True
         )
         self._process.start()
-        
+
+        # P1-3：把识别子进程放进 Job Object。父进程崩溃时内核回收整棵子树，
+        # 不再靠 pid 文件 + 镜像名（python.exe 同名实例会误判）。
+        try:
+            from core.tools.proc_owner import ProcessOwner
+            self._owner = ProcessOwner(self._process.pid)
+            if not self._owner.attach(self._process):
+                logger.warning("Job Object 绑定失败（非 Windows 或权限不足），继续运行")
+                self._owner.close()
+                self._owner = None
+        except Exception as exc:
+            logger.warning(f"Job Object 初始化失败: {exc}")
+            self._owner = None
+
         # 存入状态以便其他模块引用
         state.recognize_process = self._process
         logger.info(f"识别子进程已拉起 (PID: {self._process.pid})")
@@ -184,6 +198,15 @@ class ProcessManager:
             if self._process.is_alive():
                 logger.debug("子进程未响应优雅退出，执行强制终止")
                 self._process.terminate()
+
+        # P1-3：关闭 job 句柄，内核回收整棵子树（含常驻引擎进程）。
+        # 这一步在兜底清理之前做，避免先按 pid 猜再误杀。
+        if self._owner is not None:
+            try:
+                self._owner.close()
+            except Exception:
+                pass
+            self._owner = None
 
         # 兜底清理：worker 可能来不及走到 client.close() 就把常驻引擎进程变成孤儿
         self._cleanup_orphan_engine()
