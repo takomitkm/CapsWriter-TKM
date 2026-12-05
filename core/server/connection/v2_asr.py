@@ -636,6 +636,32 @@ class V2AsrEndpoint:
             pass
 
 
+def _runtime_metadata(model_type: str, backend: str) -> dict:
+    """start_ack 里回报的能力元数据。
+
+    优先读 worker 写出的 logs/runtime.json（requested/effective 引擎与设备、
+    语言、时间戳质量）；读不到就退回配置层能确定的最小集合，不虚报。
+    """
+    meta = {
+        'engine': model_type,
+        'model_type': model_type,
+        'backend': backend,
+        'language': 'auto',
+    }
+    try:
+        from pathlib import Path
+        import json
+        root = Path(__file__).resolve().parents[3]
+        report = json.loads((root / 'logs' / 'runtime.json').read_text(encoding='utf-8'))
+        for key in ('requested_engine', 'effective_engine', 'requested_device',
+                    'effective_device', 'language', 'timestamp_quality'):
+            if key in report:
+                meta[key] = report[key]
+    except Exception:
+        pass
+    return meta
+
+
 def settings_from_config(config) -> V2Settings:
     """从 ServerConfig 构造 v2 设置；不回显 token。"""
 
@@ -668,10 +694,5 @@ def settings_from_config(config) -> V2Settings:
         allow_insecure_loopback=bool(getattr(config, 'v2_allow_insecure_loopback', False)),
         result_timeout_seconds=number('v2_result_timeout_seconds', 15.0),
         max_audio_seconds=number('v2_max_audio_seconds', 60.0),
-        metadata={
-            'engine': text('model_type') or 'unknown',
-            'model_type': text('model_type') or 'unknown',
-            'backend': backend,
-            'language': 'auto',
-        },
+        metadata=_runtime_metadata(text('model_type') or 'unknown', backend),
     )
