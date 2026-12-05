@@ -40,6 +40,9 @@ jobs:
       - name: On-device ASR regressions (E)
         if: ${{ hashFiles('tests/e_onsite_asr_regressions.py') != '' }}
         run: python tests/e_onsite_asr_regressions.py
+      - name: Remaining hardening regressions (P0-2/P0-4/P1-x/P2)
+        if: ${{ hashFiles('tests/hardening_regressions.py') != '' }}
+        run: python tests/hardening_regressions.py
 
   pyright:
     runs-on: ubuntu-latest
