@@ -126,8 +126,11 @@ D2 与 E 各自重写过同一个 `VoiceImeService`，合并时做的是**真正
 - **P1-4 能力上报**：`logs/runtime.json` + v2 `start_ack` 里区分 requested/effective 引擎与设备、语言、`timestamp_quality`（none/estimated/aligned）
 - **P2 打包**：`copytree` 取代 `mklink /j`；ZIP 带 `.sha256` + `manifest.json`；CI 解压到干净目录校验 SHA256 与文件结构
 
-定向回归 `tests/hardening_regressions.py` 已接入 CI；另有两份不进 CI 的真实二进制验收脚本
-`tests/real_crisp_acceptance.py` / `tests/real_ffmpeg_acceptance.py`（需外部服务/系统程序）。
+定向回归 `tests/hardening_regressions.py` 已接入 CI；另有三份不进 CI 的真机验收脚本：
+`tests/p04_windows_field_acceptance.py`（真实 Tk 双窗口 + 真实 Win32 剪贴板）、
+`tests/real_crisp_acceptance.py` / `tests/real_ffmpeg_acceptance.py`（真实二进制/系统程序）。
+P0-2 断电恢复在 Debian QEMU 上以 `taskkill /F` 模拟断电实跑；P0-4 与两份真实二进制验收
+在校机 Windows 上实跑（Crisp 用 CPU 后端 + q4_k 模型，FFmpeg 9.0.2）。
 
 ### 真机实测抓到的真 bug
 
