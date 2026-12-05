@@ -138,7 +138,10 @@ D2 与 E 各自重写过同一个 `VoiceImeService`，合并时做的是**真正
   均 Disconnected，console Session 1 无登录用户），`/IT` 交互任务能创建 Tk 窗口并取得
   真实 HWND，但 `GetForegroundWindow()` 恒为 0、`SetForegroundWindow` 始终失败（三个
   Alt 键绕法 + 轮询重试均无效），焦点交叉与自动回车两项无法在校机执行，仅剪贴板用例
-  在校机 PASS（1/3）。焦点类验收需要真实交互桌面，此环境不存在。
+  在校机 PASS（1/3）。焦点类验收需要真实交互桌面，此环境不存在。QEMU Windows 客户机
+  路线也已穷尽（PE 内存系统/空间不足、golden 镜像 64 GB 摊平超出剩余磁盘、自制探针不
+  构成脚本 3/3）。**用户已明确豁免 P0-4 在本机执行**（2026-12-06），故该项以本机
+  P04_FIELD_OK 3/3 为最终验收结果。
 
 ### 真机实测抓到的真 bug
 
