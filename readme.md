@@ -116,6 +116,19 @@ python check_fork_engines.py
 D2 与 E 各自重写过同一个 `VoiceImeService`，合并时做的是**真正的双后端合并**
 （录音单栈 + 识别二选一），不是二选一覆盖。
 
+### 剩余批次收口（PR #16，2026-12-05）
+
+- **P0-2 录音持久化**：UUID `.pcm.part` 流式落盘 + 每秒 fsync 检查点 + 原子元数据；异常退出后启动扫描恢复可播放 WAV（只导出与元数据一致、按帧对齐的样本）
+- **P0-4 窗口所有权**：录音开始时记录窗口签名 `(hwnd, 进程名)`；送字前复核，焦点变了只预览、不打字/不回车/不调 LLM/不写日记；自动回车在延迟结束前再查一次；剪贴板只在不覆盖用户新内容时还原
+- **P1-1 连接隔离**：服务端会话/缓冲/失败锁全部按 `(socket_id, task_id)` 分键；v1 每帧严格校验（source、1–60 s 分段、overlap、base64、float32 有限），单连接单在飞任务，`max_size=8 MiB`
+- **P1-2 设备索引**：用枚举到的 PortAudio 索引创建 `InputStream`，不再让系统默认被二次解析
+- **P1-3 进程所有权**：Windows Job Object + `KILL_ON_JOB_CLOSE`，父进程崩溃由内核回收整棵子树；不再靠 pid 文件 + 镜像名猜
+- **P1-4 能力上报**：`logs/runtime.json` + v2 `start_ack` 里区分 requested/effective 引擎与设备、语言、`timestamp_quality`（none/estimated/aligned）
+- **P2 打包**：`copytree` 取代 `mklink /j`；ZIP 带 `.sha256` + `manifest.json`；CI 解压到干净目录校验 SHA256 与文件结构
+
+定向回归 `tests/hardening_regressions.py` 已接入 CI；另有两份不进 CI 的真实二进制验收脚本
+`tests/real_crisp_acceptance.py` / `tests/real_ffmpeg_acceptance.py`（需外部服务/系统程序）。
+
 ### 真机实测抓到的真 bug
 
 | 症状 | 根因 |
