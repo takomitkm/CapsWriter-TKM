@@ -473,8 +473,113 @@ def uuid_like(name: str) -> bool:
     return bool(re.search(r'[0-9a-f]{12}', name))
 
 
+# ---------------------------------------------------------------- P1-3
+
+def p1_3_job_object_ownership() -> None:
+    """Windows：Job Object 关闭句柄必须回收子进程树（不靠 pid 猜测）。"""
+    import os
+    import time
+    if os.name != 'nt':
+        print('     SKIP P1-3（非 Windows）')
+        return
+    import subprocess
+    from core.tools.proc_owner import ProcessOwner
+
+    proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+    try:
+        owner = ProcessOwner(proc.pid)
+        assert owner.attach(proc), 'AssignProcessToJobObject 失败'
+        assert proc.poll() is None
+        owner.close()
+        for _ in range(60):
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        assert proc.poll() is not None, '关闭 job 句柄后子进程仍存活'
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+# ---------------------------------------------------------------- P1-4
+
+def p1_4_runtime_report() -> None:
+    """能力报告要区分 requested/effective，并如实标注时间戳质量。"""
+    src = ROOT / 'core' / 'server' / 'worker' / 'model_loader.py'
+    tree = ast.parse(src.read_text(encoding='utf-8'))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'ModelLoader')
+    fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
+              and n.name == '_build_runtime_report')
+
+    class Caps:
+        TIMESTAMPS = 'TIMESTAMPS'
+        PUNC = 'PUNC'
+        HOTWORDS = 'HOTWORDS'
+
+    class FakeConfig:
+        model_type = 'firedasr_onnx'
+        language = 'auto'
+        firedasr_onnx = types.SimpleNamespace(onnx_provider='cuda')
+
+    class FakeEngine:
+        name = 'FireRedASR2'
+        effective_device = 'cuda'
+        language = 'auto'
+
+    ns = {'Config': FakeConfig, 'EngineCapabilities': Caps, 'logger': _Logger()}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])),
+                 str(src), 'exec'), ns)
+
+    class Obj:
+        _build_runtime_report = ns['_build_runtime_report']
+
+    obj = Obj()
+    obj.recognizer = FakeEngine()
+    obj.punc_model = None
+    obj.aligner = None
+    report = obj._build_runtime_report([Caps.TIMESTAMPS])
+    assert report['requested_engine'] == 'firedasr_onnx'
+    assert report['effective_engine'] == 'FireRedASR2'
+    assert report['requested_device'] == 'cuda'
+    assert report['effective_device'] == 'cuda'
+    assert report['timestamp_quality'] == 'estimated', report
+
+    obj.aligner = object()   # 挂了对齐器 → aligned
+    report = obj._build_runtime_report([Caps.TIMESTAMPS])
+    assert report['timestamp_quality'] == 'aligned', report
+
+    obj.aligner = None       # 无对齐器且引擎无时间戳 → none
+    report = obj._build_runtime_report([])
+    assert report['timestamp_quality'] == 'none', report
+
+
+# ---------------------------------------------------------------- P2
+
+def p2_packaging_contract() -> None:
+    """发布打包必须：无 junction、带 SHA256 清单、CI 解压校验。"""
+    spec = (ROOT / 'build.spec').read_text(encoding='utf-8')
+    assert 'mklink' not in spec, 'build.spec 仍在用 mklink junction'
+    assert 'copytree' in spec, 'build.spec 未复制运行时目录'
+    for name in ('THIRD-PARTY-NOTICES.md', 'config_local.example.yaml'):
+        assert name in spec, f'my_files 缺少 {name}'
+
+    zr = (ROOT / 'zip_release.py').read_text(encoding='utf-8')
+    assert 'write_release_manifest' in zr, 'zip_release 未生成发布清单'
+    assert 'sha256' in zr.lower(), 'zip_release 未计算 SHA256'
+    assert 'REQUIRED_NOTICES' in zr, 'zip_release 未校验声明文件'
+
+    wf = (ROOT / '.github' / 'workflows' / 'windows-package.yml').read_text(encoding='utf-8')
+    assert '解压到干净目录' in wf or '解压' in wf, 'workflow 缺少解压 smoke'
+    assert 'sha256' in wf.lower() or 'Get-FileHash' in wf, 'workflow 未校验 SHA256'
+    assert 'manifest.json' in wf, 'workflow 未校验 manifest'
+
+
 def main() -> int:
     check('P1-2 设备索引传递', p1_2_device_index)
+    check('P2 打包契约', p2_packaging_contract)
+    check('P1-4 运行时能力报告', p1_4_runtime_report)
+    check('P1-3 Job Object 回收子进程树', p1_3_job_object_ownership)
     check('P0-2 PCM 检查点与恢复', p0_2_pcm_part_and_recovery)
     check('P1-1 会话按 socket+task 隔离', p1_1_session_isolation)
     check('P1-1 TaskBuffer 按 socket+task 分桶', p1_1_task_buffer_isolation)

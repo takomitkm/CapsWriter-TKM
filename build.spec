@@ -251,7 +251,9 @@ my_files = [
     'hot-server.txt',
     'hot-rule.txt',
     'readme.md',
-    'LICENSE'
+    'LICENSE',
+    'THIRD-PARTY-NOTICES.md',
+    'config_local.example.yaml',
 ]
 my_folders = []     # 这里是要复制的文件夹
 dest_root = join('dist', basename(coll.name))
@@ -278,21 +280,19 @@ for file in my_files:
     copyfile(file, dest_file)
 
 
-# 为 models 文件夹建立链接，免去复制大文件
-from platform import system
-from subprocess import run
+# 把运行时需要的源码目录复制进发布目录（P2：不再用目录连接符指向构建
+# checkout —— 连接符会让 ZIP 依赖构建机路径，且在无权限环境直接失败）。
+# models 目录只建空壳：模型权重按文档由用户自行放置，不进发布包。
+from shutil import copytree
 
-if system() == 'Windows':
-    link_folders = ['models', 'assets', 'core', 'LLM', 'docs', 'log']  
-    for folder in link_folders:
-        if not exists(folder):
-            continue
-        dest_folder = join(dest_root, folder)
-        if exists(dest_folder):
-            rmtree(dest_folder)
-        # 使用管理员权限运行的命令提示符来创建目录连接符
-        cmd = ['mklink', '/j', dest_folder, folder]
-        try:
-            run(cmd, shell=True, check=True)
-        except:
-            print(f'警告：无法创建目录连接符 {dest_folder}，请手动创建或复制文件夹')
+for folder in ['assets', 'core', 'LLM', 'docs']:
+    if not exists(folder):
+        continue
+    dest_folder = join(dest_root, folder)
+    if exists(dest_folder):
+        rmtree(dest_folder)
+    copytree(folder, dest_folder, dirs_exist_ok=True)
+
+models_root = join(dest_root, 'models')
+if not exists(models_root):
+    makedirs(models_root, exist_ok=True)
