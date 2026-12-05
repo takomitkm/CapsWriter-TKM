@@ -129,8 +129,16 @@ D2 与 E 各自重写过同一个 `VoiceImeService`，合并时做的是**真正
 定向回归 `tests/hardening_regressions.py` 已接入 CI；另有三份不进 CI 的真机验收脚本：
 `tests/p04_windows_field_acceptance.py`（真实 Tk 双窗口 + 真实 Win32 剪贴板）、
 `tests/real_crisp_acceptance.py` / `tests/real_ffmpeg_acceptance.py`（真实二进制/系统程序）。
-P0-2 断电恢复在 Debian QEMU 上以 `taskkill /F` 模拟断电实跑；P0-4 与两份真实二进制验收
-在校机 Windows 上实跑（Crisp 用 CPU 后端 + q4_k 模型，FFmpeg 9.0.2）。
+执行位置如实记录：
+- 断电恢复（P0-2）在校机 QEMU Debian 客户机实跑，`taskkill /F` 模拟断电，PASS
+- 真实 CrispASR / FFmpeg 验收在校机 Windows 实跑（修好 UCRT/VC 运行库 + 自带 openblas；
+  Crisp CPU 后端 + q4_k，FFmpeg 9.0.2），均 PASS
+- P0-4 双窗口/自动回车/剪贴板验收在**本机** Windows 实跑（P04_FIELD_OK 3/3，真实 HWND
+  + 真实 Win32 剪贴板）。校机尝试失败并留证：校机仅剩断开状态的用户会话（Session 2/3/4
+  均 Disconnected，console Session 1 无登录用户），`/IT` 交互任务能创建 Tk 窗口并取得
+  真实 HWND，但 `GetForegroundWindow()` 恒为 0、`SetForegroundWindow` 始终失败（三个
+  Alt 键绕法 + 轮询重试均无效），焦点交叉与自动回车两项无法在校机执行，仅剪贴板用例
+  在校机 PASS（1/3）。焦点类验收需要真实交互桌面，此环境不存在。
 
 ### 真机实测抓到的真 bug
 
